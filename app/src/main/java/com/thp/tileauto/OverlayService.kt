@@ -107,10 +107,10 @@ class OverlayService : Service() {
         val chId = "tileauto_ch"
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.createNotificationChannel(
-            NotificationChannel(chId, "TileAuto v1.0 Service", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(chId, "TileAuto v2.0 Service", NotificationManager.IMPORTANCE_LOW)
         )
         val notif = Notification.Builder(this, chId)
-            .setContentTitle("TileAuto v1.0 • Match-3 AI")
+            .setContentTitle("TileAuto v2.0 • Match-3 AI")
             .setContentText("Đang chạy thanh điều khiển nổi & nhận diện thẻ")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .build()
@@ -234,7 +234,7 @@ class OverlayService : Service() {
         val lockIcon = if (cfg.autoSyncFrame) "🔄" else "🔒"
         val thStr = "%.2f".format(cfg.matchThreshold)
         mainHandler.post {
-            headerText?.text = "🍓 TILE AUTO v1.0 $lockIcon Ngưỡng:$thStr"
+            headerText?.text = "🧠 TILE v2.0 $lockIcon Sâu:${cfg.lookaheadDepth} Ng:$thStr"
         }
     }
 
@@ -365,7 +365,7 @@ class OverlayService : Service() {
         }
 
         val header = TextView(this).apply {
-            text = "🍓 TILE AUTO v1.0 🔒 Ngưỡng:${"%.2f".format(cfg.matchThreshold)}"
+            text = "🧠 TILE v2.0 🔒 Sâu:${cfg.lookaheadDepth} Ng:${"%.2f".format(cfg.matchThreshold)}"
             setTextColor(Color.rgb(120, 250, 175))
             textSize = 10.5f
         }
@@ -385,7 +385,7 @@ class OverlayService : Service() {
                 text = label
                 textSize = 9.5f
                 setTextColor(Color.WHITE)
-                setPadding(10, 5, 10, 5)
+                setPadding(8, 5, 8, 5)
                 minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
                 background = GradientDrawable().apply { setColor(bgColor); cornerRadius = 12f }
                 layoutParams = LinearLayout.LayoutParams(
@@ -477,7 +477,20 @@ class OverlayService : Service() {
         }
 
         row1.addView(btnAuto); row1.addView(btnAutoSoi); row1.addView(btnStep); row1.addView(btnScan)
-        row2.addView(btnAutoCalib); row2.addView(btnCalib); row2.addView(btnHud); row2.addView(btnClose)
+        val btnNgDown = makeBtn("-Ng", Color.rgb(72, 88, 115)) {
+            cfg.matchThreshold = (cfg.matchThreshold - 0.02f).coerceIn(0.12f, 0.44f)
+            updateHeaderText()
+            updateStatus("Khắt khe hơn: Ngưỡng = ${"%.2f".format(cfg.matchThreshold)}")
+            if (!busyWorker && cfg.hudEnabled && !autoRunning) analyzeAndDrawHud("SOI")
+        }
+        val btnNgUp = makeBtn("+Ng", Color.rgb(72, 88, 115)) {
+            cfg.matchThreshold = (cfg.matchThreshold + 0.02f).coerceIn(0.12f, 0.44f)
+            updateHeaderText()
+            updateStatus("Thoáng hơn: Ngưỡng = ${"%.2f".format(cfg.matchThreshold)}")
+            if (!busyWorker && cfg.hudEnabled && !autoRunning) analyzeAndDrawHud("SOI")
+        }
+
+        row2.addView(btnAutoCalib); row2.addView(btnCalib); row2.addView(btnNgDown); row2.addView(btnNgUp); row2.addView(btnHud); row2.addView(btnClose)
         root.addView(header); root.addView(statusText); root.addView(row1); root.addView(row2)
 
         val params = WindowManager.LayoutParams(
@@ -738,7 +751,7 @@ class OverlayService : Service() {
     private fun executeSingleTap(isAuto: Boolean) {
         val acc = TileAutoService.instance
         if (acc == null) {
-            updateStatus("⚠ Chưa bật Dịch vụ Hỗ trợ (TileAuto v1.0)!")
+            updateStatus("⚠ Chưa bật Dịch vụ Hỗ trợ (TileAuto v2.0)!")
             autoRunning = false
             mainHandler.post { btnAuto?.text = "▶ AUTO" }
             updateKeepScreenOn()

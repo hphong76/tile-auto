@@ -62,7 +62,7 @@ class MainActivity : Activity() {
             setOnClickListener { onClick() }
         }
 
-        root.addView(titleText("🍓 TILE AUTO v1.0 • MATCH-3 AI"))
+        root.addView(titleText("🧠 TILE AUTO v2.0 • X-RAY AI"))
 
         tvOverlayStatus = labelText("1. Quyền nổi Overlay: ...")
         root.addView(tvOverlayStatus)
@@ -70,16 +70,24 @@ class MainActivity : Activity() {
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
         })
 
-        tvAccStatus = labelText("2. Dịch vụ Hỗ trợ (TileAuto v1.0): ...")
+        tvAccStatus = labelText("2. Dịch vụ Hỗ trợ (TileAuto v2.0): ...")
         root.addView(tvAccStatus)
         root.addView(styledBtn("Mở Cài Đặt Dịch Vụ Hỗ Trợ", Color.rgb(42, 72, 120)) {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         })
 
+        val cbXray = CheckBox(this).apply {
+            text = "👁 X-Ray đọc xuyên lớp thẻ xám bị đè phía dưới"
+            isChecked = cfg.xrayEnabled
+            setTextColor(Color.rgb(95, 240, 255)); textSize = 14f; setPadding(0, 14, 0, 6)
+            setOnCheckedChangeListener { _, c -> cfg.xrayEnabled = c }
+        }
+        root.addView(cbXray)
+
         val cbSafe = CheckBox(this).apply {
             text = "🛡 Tự dừng an toàn khi khay 6/7 mà không có cặp ăn"
             isChecked = cfg.safeStopAtSix
-            setTextColor(Color.rgb(120, 250, 175)); textSize = 14f; setPadding(0, 14, 0, 6)
+            setTextColor(Color.rgb(120, 250, 175)); textSize = 14f; setPadding(0, 6, 0, 6)
             setOnCheckedChangeListener { _, c -> cfg.safeStopAtSix = c }
         }
         root.addView(cbSafe)
@@ -100,10 +108,26 @@ class MainActivity : Activity() {
         }
         root.addView(cbAutoSync)
 
+        val tvDepth = labelText("🧠 Độ sâu suy nghĩ AI (Lookahead): ${cfg.lookaheadDepth} bước (khuyên dùng 9)")
+        val sbDepth = SeekBar(this).apply {
+            max = 9 // 3 -> 12
+            progress = (cfg.lookaheadDepth - 3).coerceIn(0, 9)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, f: Boolean) {
+                    val v = 3 + p
+                    cfg.lookaheadDepth = v
+                    tvDepth.text = "🧠 Độ sâu suy nghĩ AI (Lookahead): $v bước (khuyên dùng 9)"
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+        }
+        root.addView(tvDepth); root.addView(sbDepth)
+
         val tvThresh = labelText("Ngưỡng gom 2 hình giống nhau: ${"%.2f".format(cfg.matchThreshold)} (gộp nhầm -> GIẢM; tách nhầm -> TĂNG)")
         val sbThresh = SeekBar(this).apply {
-            max = 30 // 0.12 -> 0.42
-            progress = ((cfg.matchThreshold - 0.12f) * 100f).toInt().coerceIn(0, 30)
+            max = 32 // 0.12 -> 0.44
+            progress = ((cfg.matchThreshold - 0.12f) * 100f).toInt().coerceIn(0, 32)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(s: SeekBar?, p: Int, f: Boolean) {
                     val v = 0.12f + p / 100f
@@ -118,11 +142,11 @@ class MainActivity : Activity() {
 
         val tvDelay = labelText("Độ trễ sau mỗi lần chạm thẻ: ${cfg.tapDelayMs} ms")
         val sbDelay = SeekBar(this).apply {
-            max = 1000 // 200 -> 1200
-            progress = (cfg.tapDelayMs - 200L).toInt().coerceIn(0, 1000)
+            max = 1020 // 180 -> 1200
+            progress = (cfg.tapDelayMs - 180L).toInt().coerceIn(0, 1020)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(s: SeekBar?, p: Int, f: Boolean) {
-                    val v = 200L + p
+                    val v = 180L + p
                     cfg.tapDelayMs = v
                     tvDelay.text = "Độ trễ sau mỗi lần chạm thẻ: $v ms"
                 }
@@ -132,7 +156,7 @@ class MainActivity : Activity() {
         }
         root.addView(tvDelay); root.addView(sbDelay)
 
-        root.addView(styledBtn("🚀 BẬT TOOL OVERLAY TILE v1.0", Color.rgb(24, 155, 92)) {
+        root.addView(styledBtn("🚀 BẬT TOOL OVERLAY TILE v2.0", Color.rgb(24, 155, 92)) {
             if (!Settings.canDrawOverlays(this)) {
                 Toast.makeText(this, "Bật Quyền Overlay (mục 1) trước!", Toast.LENGTH_SHORT).show()
                 return@styledBtn
@@ -155,7 +179,7 @@ class MainActivity : Activity() {
         val hasOverlay = Settings.canDrawOverlays(this)
         val hasAcc = TileAutoService.instance != null
         tvOverlayStatus.text = "1. Quyền nổi Overlay: " + if (hasOverlay) "✅ ĐÃ BẬT" else "❌ CHƯA BẬT"
-        tvAccStatus.text = "2. Dịch vụ Hỗ trợ (TileAuto v1.0): " + if (hasAcc) "✅ ĐÃ BẬT" else "❌ CHƯA BẬT"
+        tvAccStatus.text = "2. Dịch vụ Hỗ trợ (TileAuto v2.0): " + if (hasAcc) "✅ ĐÃ BẬT" else "❌ CHƯA BẬT"
     }
 
     @Deprecated("Deprecated in Java")

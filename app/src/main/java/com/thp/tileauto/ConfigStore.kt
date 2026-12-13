@@ -38,14 +38,21 @@ class ConfigStore(context: Context) {
                 .apply()
         }
 
-    // Ngưỡng gom 2 hình vào cùng 1 loại (nhỏ hơn = khắt khe hơn, lớn hơn = thoáng hơn)
     var matchThreshold: Float
-        get() = prefs.getFloat("match_threshold", 0.23f).coerceIn(0.12f, 0.42f)
-        set(v) { prefs.edit().putFloat("match_threshold", v.coerceIn(0.12f, 0.42f)).apply() }
+        get() = prefs.getFloat("match_threshold_v20", 0.24f).coerceIn(0.12f, 0.44f)
+        set(v) { prefs.edit().putFloat("match_threshold_v20", v.coerceIn(0.12f, 0.44f)).apply() }
+
+    var xrayEnabled: Boolean
+        get() = prefs.getBoolean("xray_enabled_v20", true)
+        set(v) { prefs.edit().putBoolean("xray_enabled_v20", v).apply() }
+
+    var lookaheadDepth: Int
+        get() = prefs.getInt("lookahead_depth_v20", 9).coerceIn(3, 12)
+        set(v) { prefs.edit().putInt("lookahead_depth_v20", v.coerceIn(3, 12)).apply() }
 
     var tapDelayMs: Long
-        get() = prefs.getLong("tap_delay_ms", 380L).coerceIn(200L, 1200L)
-        set(v) { prefs.edit().putLong("tap_delay_ms", v.coerceIn(200L, 1200L)).apply() }
+        get() = prefs.getLong("tap_delay_ms", 360L).coerceIn(180L, 1200L)
+        set(v) { prefs.edit().putLong("tap_delay_ms", v.coerceIn(180L, 1200L)).apply() }
 
     var hudEnabled: Boolean
         get() = prefs.getBoolean("hud_enabled", true)
