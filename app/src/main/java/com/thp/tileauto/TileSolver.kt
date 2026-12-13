@@ -4,25 +4,28 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.RectF
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 data class IconSignature(
-    val tightR: FloatArray,   // 16x16 cắt khít lõi icon (chống lệch size giữa bàn & khay)
+    val tightR: FloatArray,
     val tightG: FloatArray,
     val tightB: FloatArray,
     val tightFg: BooleanArray,
-    val fullR: FloatArray,    // 16x16 toàn mặt thẻ (dùng cho X-Ray so khớp dải hình lấp ló)
+    val fullR: FloatArray,
     val fullG: FloatArray,
     val fullB: FloatArray,
     val fullFg: BooleanArray,
     val fgCount: Int,
+    val fgRatio: Float,
     val aspect: Float,
-    val quadRgb: FloatArray,  // 4 góc (TL, TR, BL, BR) x 3 kênh RGB = 12 giá trị
-    val colorHist: FloatArray // 12 Hue + 3 Lum = 15 bins
+    val avgChroma: Float,
+    val quadRgb: FloatArray,  // 4 góc x 3 RGB = 12
+    val hsvHist: FloatArray,  // 18 Hue x 2 Sat + 4 Gray = 40 bins
+    val edgeHist: FloatArray  // 2x2 cells x 4 orientations = 16 bins (Mini-HOG)
 )
 
 data class TileItem(
@@ -40,7 +43,7 @@ data class LockedTileItem(
     val id: Int,
     val rect: RectF,
     val blockerIds: List<Int>,
-    val predictedGroupId: Int, // -1 nếu không nhìn rõ hình
+    val predictedGroupId: Int,
     val confidence: Float
 )
 
@@ -48,11 +51,13 @@ data class TileScan(
     val boardTiles: List<TileItem>,
     val trayTiles: List<TileItem>,
     val lockedTiles: List<LockedTileItem>,
-    val groupCount: Int
+    val groupCount: Int,
+    val isGameOverDim: Boolean = false
 )
 
 data class TileMove(
     val tile: TileItem?,
+    val burstTiles: List<TileItem>,
     val plannedSequence: List<TileItem>,
     val plannedClears: Int,
     val reason: String,
@@ -175,19 +180,19 @@ object TileSolver {
         }
         if (leftX < 0 || rightX - leftX < w * 0.65f) return null
 
-        val trayTop = (yStart + bestTop - 10f).coerceAtLeast(h * 0.65f)
-        val trayBot = (yStart + bestBot + 10f).coerceAtMost(h - 30f)
+        val trayTop = (yStart + bestTop - 12f).coerceAtLeast(h * 0.65f)
+        val trayBot = (yStart + bestBot + 12f).coerceAtMost(h - 24f)
         val trayRect = RectF(
-            (leftX - 8f).coerceAtLeast(10f),
+            (leftX - 4f).coerceAtLeast(8f),
             trayTop,
-            (rightX + 8f).coerceAtMost(w - 10f),
+            (rightX + 4f).coerceAtMost(w - 8f),
             trayBot
         )
         val boardRect = RectF(
-            w * 0.03f,
+            w * 0.025f,
             h * 0.275f,
-            w * 0.97f,
-            (trayTop - 18f).coerceAtLeast(h * 0.45f)
+            w * 0.975f,
+            (trayTop - 16f).coerceAtLeast(h * 0.45f)
         )
         return AutoFrameResult(boardRect, trayRect)
     }
@@ -212,11 +217,7 @@ object TileSolver {
         return changed
     }
 
-    fun isFrameStable(bmp1: Bitmap, bmp2: Bitmap, boardRect: RectF, trayRect: RectF): Boolean {
-        return countChangedSamples(bmp1, bmp2, boardRect, trayRect) <= 1
-    }
-
-    // Trích xuất đặc trưng kép: lõi icon cắt khít (Bàn <-> Khay chuẩn) + toàn thẻ (dùng cho X-Ray)
+    // Trích xuất đặc trưng 4 lớp: Lõi ảnh 16x16 + HSV 40-bin + Mini-HOG 16-bin + 4 góc RGB
     private fun extractSignature(
         buf: IntArray,
         bw: Int,
@@ -254,17 +255,17 @@ object TileSolver {
             return Triple(rArr, gArr, bArr)
         }
 
-        // 1. Toàn mặt thẻ (8%..92%) phục vụ X-Ray
+        // 1. Bản mẫu toàn mặt thẻ cho X-Ray
         val (fullR, fullG, fullB) = samplePatch(tileRect.left + w * 0.08f, tileRect.top + h * 0.08f, w * 0.84f, h * 0.84f)
         val fullFg = BooleanArray(G2)
         for (i in 0 until G2) {
             val r = fullR[i] * 255f; val g = fullG[i] * 255f; val b = fullB[i] * 255f
             val lum = 0.299f * r + 0.587f * g + 0.114f * b
             val ch = max(r, max(g, b)) - min(r, min(g, b))
-            if (lum < 224f || ch > 26f) fullFg[i] = true
+            if (lum < 224f || ch > 25f) fullFg[i] = true
         }
 
-        // 2. Tìm bounding box khít của hình vẽ bên trong (11%..89% mặt thẻ)
+        // 2. Cắt khít hình vẽ bên trong (bỏ hoàn toàn phần nền trắng thừa -> miễn nhiễm chênh kích thước Bàn vs Khay)
         val scanL = (tileRect.left + w * 0.11f - bLeft).toInt().coerceIn(0, bw - 1)
         val scanR = (tileRect.left + w * 0.89f - bLeft).toInt().coerceIn(scanL, bw - 1)
         val scanT = (tileRect.top + h * 0.11f - bTop).toInt().coerceIn(0, bh - 1)
@@ -280,7 +281,7 @@ object TileSolver {
                 val r = Color.red(p); val g = Color.green(p); val b = Color.blue(p)
                 val lum = 0.299 * r + 0.587 * g + 0.114 * b
                 val ch = max(r, max(g, b)) - min(r, min(g, b))
-                if (lum < 222.0 || ch > 26) {
+                if (lum < 220.0 || ch > 25) {
                     if (lx < icMinX) icMinX = lx
                     if (lx > icMaxX) icMaxX = lx
                     if (ly < icMinY) icMinY = ly
@@ -291,28 +292,25 @@ object TileSolver {
         }
 
         val icW: Float; val icH: Float; val icX0: Float; val icY0: Float
-        if (icHits >= 12 && icMaxX - icMinX >= 10 && icMaxY - icMinY >= 10) {
+        if (icHits >= 10 && icMaxX - icMinX >= 10 && icMaxY - icMinY >= 10) {
             val rawW = (icMaxX - icMinX + 2).toFloat()
             val rawH = (icMaxY - icMinY + 2).toFloat()
-            val padX = rawW * 0.05f
-            val padY = rawH * 0.05f
-            icX0 = bLeft + icMinX - padX
-            icY0 = bTop + icMinY - padY
-            icW = rawW + padX * 2f
-            icH = rawH + padY * 2f
+            val padX = rawW * 0.05f; val padY = rawH * 0.05f
+            icX0 = bLeft + icMinX - padX; icY0 = bTop + icMinY - padY
+            icW = rawW + padX * 2f; icH = rawH + padY * 2f
         } else {
-            icX0 = tileRect.left + w * 0.14f
-            icY0 = tileRect.top + h * 0.14f
-            icW = w * 0.72f
-            icH = h * 0.72f
+            icX0 = tileRect.left + w * 0.14f; icY0 = tileRect.top + h * 0.14f
+            icW = w * 0.72f; icH = h * 0.72f
         }
 
         val (tightR, tightG, tightB) = samplePatch(icX0, icY0, icW, icH)
         val tightFg = BooleanArray(G2)
-        val hist = FloatArray(15)
+        val tightLum = FloatArray(G2)
+        val hsvHist = FloatArray(40)
         val quadR = FloatArray(4); val quadG = FloatArray(4); val quadB = FloatArray(4)
         val quadCnt = IntArray(4)
         var fgCount = 0
+        var chromaSum = 0f
         val hsv = FloatArray(3)
 
         for (gy in 0 until G) {
@@ -323,26 +321,30 @@ object TileSolver {
                 val r = (tightR[idx] * 255f).toInt()
                 val g = (tightG[idx] * 255f).toInt()
                 val b = (tightB[idx] * 255f).toInt()
-                val lum = 0.299 * r + 0.587 * g + 0.114 * b
+                val lum = 0.299f * r + 0.587f * g + 0.114f * b
+                tightLum[idx] = lum / 255f
                 val ch = max(r, max(g, b)) - min(r, min(g, b))
-                if (lum < 224.0 || ch > 26) {
+                if (lum < 222f || ch > 25) {
                     tightFg[idx] = true
                     fgCount++
+                    chromaSum += ch
                     val q = qy + if (gx < G / 2) 0 else 1
                     quadR[q] += tightR[idx]; quadG[q] += tightG[idx]; quadB[q] += tightB[idx]
                     quadCnt[q]++
 
                     Color.RGBToHSV(r, g, b, hsv)
-                    if (hsv[1] >= 0.18f && hsv[2] >= 0.22f) {
-                        val hBin = ((hsv[0] / 30f).toInt()).coerceIn(0, 11)
-                        hist[hBin] += 1f
+                    if (hsv[1] >= 0.16f && hsv[2] >= 0.20f) {
+                        val hBin = ((hsv[0] / 20f).toInt()).coerceIn(0, 17)
+                        val satOff = if (hsv[1] >= 0.48f) 18 else 0
+                        hsvHist[satOff + hBin] += 1f
                     } else {
                         val lBin = when {
-                            lum < 95.0 -> 12
-                            lum < 175.0 -> 13
-                            else -> 14
+                            lum < 70f -> 36
+                            lum < 130f -> 37
+                            lum < 185f -> 38
+                            else -> 39
                         }
-                        hist[lBin] += 1f
+                        hsvHist[lBin] += 1f
                     }
                 }
             }
@@ -350,7 +352,7 @@ object TileSolver {
 
         if (fgCount > 0) {
             val inv = 1f / fgCount
-            for (i in hist.indices) hist[i] *= inv
+            for (i in hsvHist.indices) hsvHist[i] *= inv
         }
         val quadRgb = FloatArray(12)
         for (q in 0 until 4) {
@@ -363,13 +365,41 @@ object TileSolver {
             }
         }
 
+        // 3. Mini-HOG 2x2 cells x 4 hướng cạnh -> tách sắc nét chấm nấm, hạt bơ, cuống lá, mắt cười!
+        val edgeHist = FloatArray(16)
+        var edgeMagSum = 0f
+        for (gy in 1 until G - 1) {
+            val cy = if (gy < G / 2) 0 else 2
+            val rOff = gy * G
+            for (gx in 1 until G - 1) {
+                val dx = tightLum[rOff + gx + 1] - tightLum[rOff + gx - 1]
+                val dy = tightLum[rOff + G + gx] - tightLum[rOff - G + gx]
+                val mag = sqrt(dx * dx + dy * dy)
+                if (mag > 0.04f) {
+                    var ang = atan2(dy.toDouble(), dx.toDouble())
+                    if (ang < 0.0) ang += Math.PI
+                    val oBin = ((ang / Math.PI) * 4.0).toInt().coerceIn(0, 3)
+                    val cell = cy + if (gx < G / 2) 0 else 1
+                    edgeHist[cell * 4 + oBin] += mag
+                    edgeMagSum += mag
+                }
+            }
+        }
+        if (edgeMagSum > 1e-4f) {
+            val invE = 1f / edgeMagSum
+            for (i in edgeHist.indices) edgeHist[i] *= invE
+        }
+
         return IconSignature(
             tightR, tightG, tightB, tightFg,
             fullR, fullG, fullB, fullFg,
             fgCount,
+            fgCount.toFloat() / G2,
             (icW / icH.coerceAtLeast(1f)).coerceIn(0.4f, 2.5f),
+            if (fgCount > 0) chromaSum / fgCount else 0f,
             quadRgb,
-            hist
+            hsvHist,
+            edgeHist
         )
     }
 
@@ -377,12 +407,16 @@ object TileSolver {
         if (a.fgCount < 6 || b.fgCount < 6) return 1.0f
 
         var histDiff = 0f
-        for (i in a.colorHist.indices) histDiff += abs(a.colorHist[i] - b.colorHist[i])
+        for (i in a.hsvHist.indices) histDiff += abs(a.hsvHist[i] - b.hsvHist[i])
         histDiff *= 0.5f
         if (histDiff > 0.74f) return 0.76f + histDiff * 0.24f
 
         val aspectDiff = abs(a.aspect - b.aspect) / max(a.aspect, b.aspect)
-        if (aspectDiff > 0.42f) return 0.72f + aspectDiff * 0.28f
+        if (aspectDiff > 0.40f) return 0.74f + aspectDiff * 0.26f
+
+        var edgeDiff = 0f
+        for (i in a.edgeHist.indices) edgeDiff += abs(a.edgeHist[i] - b.edgeHist[i])
+        edgeDiff *= 0.5f
 
         var quadDiff = 0f
         for (q in 0 until 4) {
@@ -394,49 +428,138 @@ object TileSolver {
         quadDiff /= 4f
 
         var bestSpatial = 999f
+        var bestIouDiff = 1f
         for (dy in -1..1) {
             for (dx in -1..1) {
                 var diffSum = 0f
                 var unionCnt = 0
+                var interCnt = 0
                 for (y in 1 until G - 1) {
                     val rowA = y * G
                     val rowB = (y + dy) * G
                     for (x in 1 until G - 1) {
                         val ia = rowA + x
                         val ib = rowB + (x + dx)
-                        if (a.tightFg[ia] || b.tightFg[ib]) {
+                        val fa = a.tightFg[ia]
+                        val fb = b.tightFg[ib]
+                        if (fa || fb) {
+                            unionCnt++
+                            if (fa && fb) interCnt++
                             val dr = a.tightR[ia] - b.tightR[ib]
                             val dg = a.tightG[ia] - b.tightG[ib]
                             val db = a.tightB[ia] - b.tightB[ib]
-                            diffSum += sqrt(dr * dr + dg * dg + db * db)
-                            unionCnt++
+                            // Trọng số cảm nhận mắt người cho RGB
+                            diffSum += sqrt(dr * dr * 0.30f + dg * dg * 0.45f + db * db * 0.25f)
                         }
                     }
                 }
                 if (unionCnt >= 8) {
-                    val norm = (diffSum / unionCnt) / 1.732f
-                    if (norm < bestSpatial) bestSpatial = norm
+                    val norm = diffSum / unionCnt
+                    if (norm < bestSpatial) {
+                        bestSpatial = norm
+                        bestIouDiff = 1f - (interCnt.toFloat() / unionCnt)
+                    }
                 }
             }
         }
         if (bestSpatial > 90f) return 1.0f
-        return bestSpatial * 0.56f + quadDiff * 0.20f + histDiff * 0.16f + aspectDiff * 0.08f
+        return bestSpatial * 0.46f +
+            histDiff * 0.20f +
+            quadDiff * 0.14f +
+            edgeDiff * 0.10f +
+            bestIouDiff * 0.06f +
+            aspectDiff * 0.04f
     }
 
-    private fun detectWhiteTilesInRegion(
+    // ĐỌC CHÍNH XÁC 7 Ô CỐ ĐỊNH TRONG THANH KHAY (không bao giờ dính 2 thẻ sát nhau hay đếm sót khay 6/7!)
+    private fun detectExactTraySlots(
         bmp: Bitmap,
-        region: RectF,
-        isTray: Boolean,
-        screenW: Int,
-        bgR: Int,
-        bgG: Int,
-        bgB: Int,
+        trayRect: RectF,
         startId: Int
     ): List<TileItem> {
-        val rL = region.left.toInt().coerceIn(0, bmp.width - 20)
-        val rT = region.top.toInt().coerceIn(0, bmp.height - 20)
-        val rR = region.right.toInt().coerceIn(rL + 19, bmp.width - 1)
-        val rB = region.bottom.toInt().coerceIn(rT + 19, bmp.height - 1)
+        val rL = trayRect.left.toInt().coerceIn(0, bmp.width - 28)
+        val rT = trayRect.top.toInt().coerceIn(0, bmp.height - 24)
+        val rR = trayRect.right.toInt().coerceIn(rL + 27, bmp.width - 1)
+        val rB = trayRect.bottom.toInt().coerceIn(rT + 23, bmp.height - 1)
+        val bw = rR - rL + 1
+        val bh = rB - rT + 1
+
+        val buf = IntArray(bw * bh)
+        bmp.getPixels(buf, 0, bw, rL, rT, bw, bh)
+
+        // Tìm biên trái/phải thật sự của thanh khay (nơi pixel khác màu nền ngoài) để chia đúng 7 khe
+        val slotW = bw / 7f
+        val items = ArrayList<TileItem>(7)
+        var curId = startId
+
+        for (slot in 0 until 7) {
+            val sx0 = (slot * slotW + 2f).toInt().coerceIn(0, bw - 4)
+            val sx1 = ((slot + 1) * slotW - 2f).toInt().coerceIn(sx0 + 3, bw - 1)
+
+            var minX = sx1; var maxX = sx0
+            var minY = bh - 1; var maxY = 0
+            var whiteHits = 0
+            var totalSampled = 0
+
+            for (ly in 2 until bh - 2 step 2) {
+                val rOff = ly * bw
+                for (lx in sx0..sx1 step 2) {
+                    totalSampled++
+                    val p = buf[rOff + lx]
+                    val r = Color.red(p); val g = Color.green(p); val b = Color.blue(p)
+                    val lum = 0.299 * r + 0.587 * g + 0.114 * b
+                    val ch = max(r, max(g, b)) - min(r, min(g, b))
+                    if (lum >= 216.0 && ch <= 44) {
+                        whiteHits++
+                        if (lx < minX) minX = lx
+                        if (lx > maxX) maxX = lx
+                        if (ly < minY) minY = ly
+                        if (ly > maxY) maxY = ly
+                    }
+                }
+            }
+
+            if (totalSampled > 0 && whiteHits.toFloat() / totalSampled >= 0.13f) {
+                val wBox = (maxX - minX + 2).toFloat()
+                val hBox = (maxY - minY + 2).toFloat()
+                if (wBox >= slotW * 0.52f && hBox >= bh * 0.36f) {
+                    val rect = RectF(
+                        (rL + minX).toFloat(),
+                        (rT + minY).toFloat(),
+                        (rL + maxX + 1).toFloat(),
+                        (rT + maxY + 1).toFloat()
+                    )
+                    val sig = extractSignature(buf, bw, bh, rL, rT, rect)
+                    items.add(
+                        TileItem(
+                            id = curId++,
+                            isTray = true,
+                            rect = rect,
+                            cx = rect.centerX(),
+                            cy = rect.centerY(),
+                            underlapScore = 0,
+                            sig = sig
+                        )
+                    )
+                }
+            }
+        }
+        return items
+    }
+
+    // PHÁT HIỆN THẺ LỚP TRÊN TRÊN ĐỐNG XẾP LỆCH (Viền 1px + Sliding-Window NMS + Kiểm tra 8 điểm Unblocked)
+    private fun detectBoardTopTiles(
+        bmp: Bitmap,
+        boardRect: RectF,
+        trayRect: RectF,
+        bgR: Int,
+        bgG: Int,
+        bgB: Int
+    ): List<TileItem> {
+        val rL = boardRect.left.toInt().coerceIn(0, bmp.width - 20)
+        val rT = boardRect.top.toInt().coerceIn(0, bmp.height - 20)
+        val rR = boardRect.right.toInt().coerceIn(rL + 19, bmp.width - 1)
+        val rB = boardRect.bottom.toInt().coerceIn(rT + 19, bmp.height - 1)
         val bw = rR - rL + 1
         val bh = rB - rT + 1
 
@@ -448,8 +571,9 @@ object TileSolver {
         val mh = (bh - 1) / step + 1
         if (mw < 8 || mh < 8) return emptyList()
 
-        // Lọc mặt thẻ trắng có kiểm tra viền tối +-1px (tách sạch 2 thẻ xếp sát nhau ở màn cao!)
+        // 1. Tạo mặt nạ trắng sạch có tường chắn viền tối ở độ phân giải gốc (step=1, bán kính 2px)
         val whiteMask = BooleanArray(mw * mh)
+        val whiteRaw = BooleanArray(mw * mh)
         for (gy in 0 until mh) {
             val ly = (gy * step).coerceAtMost(bh - 1)
             val rowOff = ly * bw
@@ -461,23 +585,27 @@ object TileSolver {
                 val lum = 0.299 * r + 0.587 * g + 0.114 * b
                 val ch = max(r, max(g, b)) - min(r, min(g, b))
                 val diffBg = rgbDist(r, g, b, bgR, bgG, bgB)
-                if (lum >= 216.0 && ch <= 42 && (isTray || diffBg >= 28.0)) {
-                    var nearDarkBorder = false
-                    if (lx > 0 && pixelLum(buf[rowOff + lx - 1]) < 128.0) nearDarkBorder = true
-                    else if (lx + 1 < bw && pixelLum(buf[rowOff + lx + 1]) < 128.0) nearDarkBorder = true
-                    else if (ly > 0 && pixelLum(buf[(ly - 1) * bw + lx]) < 128.0) nearDarkBorder = true
-                    else if (ly + 1 < bh && pixelLum(buf[(ly + 1) * bw + lx]) < 128.0) nearDarkBorder = true
-                    if (!nearDarkBorder) whiteMask[mOff + gx] = true
+                if (lum >= 220.0 && ch <= 38 && diffBg >= 28.0) {
+                    whiteRaw[mOff + gx] = true
+                    var blockedBorder = false
+                    for (dd in -2..2) {
+                        val nx = lx + dd
+                        if (nx in 0 until bw && pixelLum(buf[rowOff + nx]) < 138.0) { blockedBorder = true; break }
+                        val ny = ly + dd
+                        if (ny in 0 until bh && pixelLum(buf[ny * bw + lx]) < 138.0) { blockedBorder = true; break }
+                    }
+                    if (!blockedBorder) whiteMask[mOff + gx] = true
                 }
             }
         }
 
         val visited = BooleanArray(mw * mh)
         val queue = IntArray(mw * mh)
-        val rawBoxes = ArrayList<RectF>(56)
+        val rawBoxes = ArrayList<RectF>(64)
 
-        val minSidePx = (screenW * 0.058f).toInt().coerceAtLeast(44)
-        val minPixels = ((minSidePx / step) * 4).coerceAtLeast(32)
+        val priorTile = (trayRect.width() / 7f).coerceIn(bmp.width * 0.085f, bmp.width * 0.165f)
+        val minSidePx = (priorTile * 0.56f).toInt().coerceAtLeast(42)
+        val minPixels = ((minSidePx / step) * 4).coerceAtLeast(30)
 
         for (i in whiteMask.indices) {
             if (!whiteMask[i] || visited[i]) continue
@@ -489,12 +617,9 @@ object TileSolver {
 
             while (qh < qt) {
                 val cur = queue[qh++]
-                val gx = cur % mw
-                val gy = cur / mw
-                if (gx < minX) minX = gx
-                if (gx > maxX) maxX = gx
-                if (gy < minY) minY = gy
-                if (gy > maxY) maxY = gy
+                val gx = cur % mw; val gy = cur / mw
+                if (gx < minX) minX = gx; if (gx > maxX) maxX = gx
+                if (gy < minY) minY = gy; if (gy > maxY) maxY = gy
 
                 if (gx > 0 && whiteMask[cur - 1] && !visited[cur - 1]) { visited[cur - 1] = true; queue[qt++] = cur - 1 }
                 if (gx + 1 < mw && whiteMask[cur + 1] && !visited[cur + 1]) { visited[cur + 1] = true; queue[qt++] = cur + 1 }
@@ -503,15 +628,15 @@ object TileSolver {
             }
 
             if (qt >= minPixels) {
-                val boxW = (maxX - minX + 1) * step + 2
-                val boxH = (maxY - minY + 1) * step + 2
+                val boxW = (maxX - minX + 1) * step + 4
+                val boxH = (maxY - minY + 1) * step + 4
                 if (boxW >= minSidePx && boxH >= minSidePx) {
                     rawBoxes.add(
                         RectF(
-                            (rL + minX * step - 1).toFloat().coerceAtLeast(rL.toFloat()),
-                            (rT + minY * step - 1).toFloat().coerceAtLeast(rT.toFloat()),
-                            (rL + maxX * step + step + 1).toFloat().coerceAtMost(rR.toFloat()),
-                            (rT + maxY * step + step + 1).toFloat().coerceAtMost(rB.toFloat())
+                            (rL + minX * step - 2).toFloat().coerceAtLeast(rL.toFloat()),
+                            (rT + minY * step - 2).toFloat().coerceAtLeast(rT.toFloat()),
+                            (rL + maxX * step + step + 2).toFloat().coerceAtMost(rR.toFloat()),
+                            (rT + maxY * step + step + 2).toFloat().coerceAtMost(rB.toFloat())
                         )
                     )
                 }
@@ -520,104 +645,161 @@ object TileSolver {
 
         if (rawBoxes.isEmpty()) return emptyList()
 
-        val smallSides = rawBoxes.map { min(it.width(), it.height()) }.sorted()
-        val estTile = if (isTray) {
-            (region.width() / 7.2f).coerceIn(screenW * 0.08f, screenW * 0.16f)
+        // Ước lượng kích thước thẻ chuẩn từ các thẻ đơn sạch (aspect ~ 1:1) kết hợp prior từ khay 7 ô
+        val cleanSquareSizes = rawBoxes
+            .filter {
+                val asp = it.width() / it.height()
+                asp in 0.80f..1.25f && it.width() in (priorTile * 0.72f)..(priorTile * 1.32f)
+            }
+            .map { (it.width() + it.height()) / 2f }
+            .sorted()
+        val estTile = if (cleanSquareSizes.size >= 3) {
+            cleanSquareSizes[cleanSquareSizes.size / 2]
         } else {
-            smallSides[smallSides.size / 2].coerceIn(screenW * 0.075f, screenW * 0.175f)
-        }
-        val splitBoxes = ArrayList<RectF>(rawBoxes.size + 8)
-
-        for (box in rawBoxes) {
-            val nx = if (box.width() >= estTile * 1.65f) (box.width() / estTile).roundToInt().coerceIn(1, 7) else 1
-            val ny = if (!isTray && box.height() >= estTile * 1.65f) (box.height() / estTile).roundToInt().coerceIn(1, 7) else 1
-
-            if (nx == 1 && ny == 1) {
-                val aspect = box.width() / box.height()
-                if (aspect in 0.65f..1.50f && box.width() <= screenW * 0.24f && box.height() <= screenW * 0.24f) {
-                    splitBoxes.add(box)
-                }
-            } else {
-                val subW = box.width() / nx
-                val subH = box.height() / ny
-                for (ry in 0 until ny) {
-                    for (rx in 0 until nx) {
-                        val sb = RectF(
-                            box.left + rx * subW,
-                            box.top + ry * subH,
-                            box.left + (rx + 1) * subW,
-                            box.top + (ry + 1) * subH
-                        )
-                        val gL = ((sb.left - rL) / step).toInt().coerceIn(0, mw - 1)
-                        val gR = ((sb.right - rL) / step).toInt().coerceIn(gL, mw - 1)
-                        val gT = ((sb.top - rT) / step).toInt().coerceIn(0, mh - 1)
-                        val gB = ((sb.bottom - rT) / step).toInt().coerceIn(gT, mh - 1)
-                        var wHits = 0; var tot = 0
-                        for (gy in gT..gB) {
-                            val rOff = gy * mw
-                            for (gx in gL..gR) {
-                                if (whiteMask[rOff + gx]) wHits++
-                                tot++
-                            }
-                        }
-                        if (tot > 0 && wHits.toFloat() / tot >= 0.14f) splitBoxes.add(sb)
-                    }
-                }
-            }
+            priorTile
         }
 
-        val cleanBoxes = ArrayList<RectF>(splitBoxes.size)
-        for (i in splitBoxes.indices) {
-            val a = splitBoxes[i]
-            var nested = false
-            for (j in splitBoxes.indices) {
-                if (i == j) continue
-                val b = splitBoxes[j]
-                if (b.width() * b.height() > a.width() * a.height() * 1.15f &&
-                    b.contains(a.centerX(), a.centerY())
-                ) {
-                    nested = true; break
-                }
-            }
-            if (!nested) cleanBoxes.add(a)
-        }
-
-        if (isTray) cleanBoxes.sortBy { it.left }
-        else cleanBoxes.sortWith(compareBy<RectF> { (it.top / 40f).toInt() }.thenBy { it.left })
-
-        val items = ArrayList<TileItem>(cleanBoxes.size)
-        var curId = startId
-
-        for (box in cleanBoxes) {
-            val sig = extractSignature(buf, bw, bh, rL, rT, box)
-            var underScore = 0
-            if (!isTray) {
-                val probePts = arrayOf(
-                    Pair(box.centerX(), box.top - 18f),
-                    Pair(box.left + box.width() * 0.25f, box.top - 22f),
-                    Pair(box.right - box.width() * 0.25f, box.top - 22f),
-                    Pair(box.centerX(), box.top - 34f),
-                    Pair(box.left - 16f, box.centerY()),
-                    Pair(box.right + 16f, box.centerY()),
-                    Pair(box.centerX(), box.bottom + 26f)
-                )
-                for ((pxF, pyF) in probePts) {
-                    val lx = pxF.toInt() - rL
-                    val ly = pyF.toInt() - rT
-                    if (lx in 0 until bw && ly in 0 until bh) {
-                        val p = buf[ly * bw + lx]
+        // Kiểm tra 8 điểm vành trong (4 góc + 4 giữa cạnh) xem thẻ có BỊ THẺ KHÁC ĐÈ LÊN KHÔNG!
+        fun unblockedIntegrityScore(box: RectF): Float {
+            val w = box.width(); val h = box.height()
+            val pts = arrayOf(
+                Pair(0.11f, 0.11f), Pair(0.89f, 0.11f), Pair(0.11f, 0.89f), Pair(0.89f, 0.89f),
+                Pair(0.50f, 0.08f), Pair(0.50f, 0.92f), Pair(0.08f, 0.50f), Pair(0.92f, 0.50f)
+            )
+            var cornerOk = 0
+            var edgeOk = 0
+            for (idx in pts.indices) {
+                val px = (box.left + w * pts[idx].first).toInt()
+                val py = (box.top + h * pts[idx].second).toInt()
+                var bright = false
+                for (dy in -2..2 step 2) {
+                    val ly = (py + dy - rT).coerceIn(0, bh - 1)
+                    val rOff = ly * bw
+                    for (dx in -2..2 step 2) {
+                        val lx = (px + dx - rL).coerceIn(0, bw - 1)
+                        val p = buf[rOff + lx]
                         val lum = pixelLum(p)
                         val ch = pixelChroma(p)
-                        val diffBg = rgbDist(Color.red(p), Color.green(p), Color.blue(p), bgR, bgG, bgB)
-                        if (lum in 72.0..186.0 && ch < 44 && diffBg > 32.0) underScore++
+                        if (lum >= 214.0 && ch <= 46) { bright = true; break }
                     }
+                    if (bright) break
+                }
+                if (bright) {
+                    if (idx < 4) cornerOk++ else edgeOk++
                 }
             }
+            if (cornerOk < 3 || (cornerOk + edgeOk) < 5) return 0f
+            return (cornerOk * 1.5f + edgeOk) / 10f
+        }
+
+        val candidates = ArrayList<Pair<RectF, Float>>(rawBoxes.size + 12)
+
+        for (box in rawBoxes) {
+            val isOversized = box.width() > estTile * 1.36f || box.height() > estTile * 1.36f
+            if (!isOversized) {
+                val asp = box.width() / box.height()
+                if (asp in 0.74f..1.34f &&
+                    box.width() in (estTile * 0.72f)..(estTile * 1.36f) &&
+                    box.height() in (estTile * 0.72f)..(estTile * 1.36f)
+                ) {
+                    val sc = unblockedIntegrityScore(box)
+                    if (sc > 0f) candidates.add(Pair(box, sc))
+                }
+            } else {
+                // Mảng lớn do 2+ thẻ xếp lệch chạm nhau -> dùng Sliding-Window + NMS đúng kích thước estTile!
+                val winStep = (estTile * 0.14f).toInt().coerceAtLeast(10)
+                val localHits = ArrayList<Pair<RectF, Float>>(32)
+                var y = box.top
+                while (y + estTile * 0.85f <= box.bottom + 4f) {
+                    var x = box.left
+                    while (x + estTile * 0.85f <= box.right + 4f) {
+                        val sub = RectF(x, y, x + estTile, y + estTile)
+                        val sc = unblockedIntegrityScore(sub)
+                        if (sc >= 0.70f) {
+                            // Kiểm tra có hình vẽ ở lõi thẻ (tránh chọn khoảng trắng rỗng)
+                            val cx = (sub.centerX() - rL).toInt().coerceIn(0, bw - 1)
+                            val cy = (sub.centerY() - rT).toInt().coerceIn(0, bh - 1)
+                            val pMid = buf[cy * bw + cx]
+                            val bonus = if (pixelLum(pMid) < 225.0 || pixelChroma(pMid) > 25) 0.15f else 0f
+                            localHits.add(Pair(sub, sc + bonus))
+                        }
+                        x += winStep
+                    }
+                    y += winStep
+                }
+                localHits.sortByDescending { it.second }
+                val nmsKept = ArrayList<Pair<RectF, Float>>(8)
+                for (hItem in localHits) {
+                    var overlaps = false
+                    for (kItem in nmsKept) {
+                        if (abs(hItem.first.centerX() - kItem.first.centerX()) < estTile * 0.68f &&
+                            abs(hItem.first.centerY() - kItem.first.centerY()) < estTile * 0.68f
+                        ) {
+                            overlaps = true; break
+                        }
+                    }
+                    if (!overlaps) nmsKept.add(hItem)
+                }
+                candidates.addAll(nmsKept)
+            }
+        }
+
+        // NMS toàn bàn để đảm bảo không sinh 2 khung trùng tâm
+        candidates.sortByDescending { it.second }
+        val finalBoxes = ArrayList<RectF>(candidates.size)
+        for ((box, _) in candidates) {
+            var dup = false
+            for (kept in finalBoxes) {
+                if (abs(box.centerX() - kept.centerX()) < estTile * 0.62f &&
+                    abs(box.centerY() - kept.centerY()) < estTile * 0.62f
+                ) {
+                    dup = true; break
+                }
+            }
+            if (!dup) finalBoxes.add(box)
+        }
+
+        finalBoxes.sortWith(compareBy<RectF> { (it.top / 40f).toInt() }.thenBy { it.left })
+
+        val items = ArrayList<TileItem>(finalBoxes.size)
+        val boardCx = boardRect.centerX()
+        val boardCy = boardRect.centerY()
+
+        for ((idIdx, box) in finalBoxes.withIndex()) {
+            val sig = extractSignature(buf, bw, bh, rL, rT, box)
+            // Tính điểm độ sâu đè lớp (số thẻ xám/bóng ngay sát quanh thẻ + điểm vùng trung tâm đống)
+            var underScore = 0
+            val probePts = arrayOf(
+                Pair(box.centerX(), box.top - 18f),
+                Pair(box.left + box.width() * 0.25f, box.top - 20f),
+                Pair(box.right - box.width() * 0.25f, box.top - 20f),
+                Pair(box.centerX(), box.top - 36f),
+                Pair(box.left - 16f, box.centerY()),
+                Pair(box.right + 16f, box.centerY()),
+                Pair(box.centerX(), box.bottom + 28f),
+                Pair(box.left - 14f, box.top - 14f),
+                Pair(box.right + 14f, box.top - 14f)
+            )
+            for ((pxF, pyF) in probePts) {
+                val lx = pxF.toInt() - rL
+                val ly = pyF.toInt() - rT
+                if (lx in 0 until bw && ly in 0 until bh) {
+                    val p = buf[ly * bw + lx]
+                    val lum = pixelLum(p)
+                    val ch = pixelChroma(p)
+                    val diffBg = rgbDist(Color.red(p), Color.green(p), Color.blue(p), bgR, bgG, bgB)
+                    if (lum in 68.0..190.0 && ch < 46 && diffBg > 32.0) underScore++
+                }
+            }
+            // Cộng nhẹ điểm ưu tiên bóc khu trung tâm đống thẻ sâu
+            val distNorm = hypot((box.centerX() - boardCx).toDouble(), (box.centerY() - boardCy).toDouble()) /
+                (boardRect.width() * 0.5).coerceAtLeast(1.0)
+            if (distNorm < 0.55) underScore += 2
 
             items.add(
                 TileItem(
-                    id = curId++,
-                    isTray = isTray,
+                    id = idIdx,
+                    isTray = false,
                     rect = box,
                     cx = box.centerX(),
                     cy = box.centerY(),
@@ -629,7 +811,6 @@ object TileSolver {
         return items
     }
 
-    // X-RAY VISION: Phát hiện thẻ xám bị đè phía dưới + tăng sáng ngược + so khớp với từng nhóm hình đã biết!
     private fun detectLockedPeekingTiles(
         bmp: Bitmap,
         boardRect: RectF,
@@ -659,13 +840,11 @@ object TileSolver {
         val mh = (bh - 1) / step + 1
         if (mw < 8 || mh < 8) return emptyList()
 
-        // Đánh dấu vùng các thẻ sáng trên cùng (có đệm nhẹ để không dính viền thẻ sáng)
         val topMask = BooleanArray(mw * mh)
         for (t in boardTiles) {
             val x0 = ((t.rect.left - 3f - rL) / step).toInt().coerceIn(0, mw - 1)
             val x1 = ((t.rect.right + 3f - rL) / step).toInt().coerceIn(x0, mw - 1)
             val y0 = ((t.rect.top - 3f - rT) / step).toInt().coerceIn(0, mh - 1)
-            // Mở rộng xuống dưới thêm chút để che luôn phần gờ 3D vàng-xanh dưới đáy thẻ sáng
             val y1 = ((t.rect.bottom + estH * 0.16f - rT) / step).toInt().coerceIn(y0, mh - 1)
             for (gy in y0..y1) {
                 val rOff = gy * mw
@@ -673,7 +852,6 @@ object TileSolver {
             }
         }
 
-        // Bắt các mảng thẻ xám (phần nền xám + phần icon bị làm tối nằm trên thẻ xám)
         val grayMask = BooleanArray(mw * mh)
         for (gy in 0 until mh) {
             val ly = (gy * step).coerceAtMost(bh - 1)
@@ -702,10 +880,10 @@ object TileSolver {
 
         val visited = BooleanArray(mw * mh)
         val queue = IntArray(mw * mh)
-        val lockedList = ArrayList<LockedTileItem>(32)
+        val lockedList = ArrayList<LockedTileItem>(36)
         var lockId = 0
 
-        val minW = estW * 0.42f
+        val minW = estW * 0.40f
         val minH = estH * 0.18f
 
         for (i in grayMask.indices) {
@@ -713,17 +891,13 @@ object TileSolver {
             var qh = 0; var qt = 0
             var minX = Int.MAX_VALUE; var maxX = -1
             var minY = Int.MAX_VALUE; var maxY = -1
-            visited[i] = true
-            queue[qt++] = i
+            visited[i] = true; queue[qt++] = i
 
             while (qh < qt) {
                 val cur = queue[qh++]
-                val gx = cur % mw
-                val gy = cur / mw
-                if (gx < minX) minX = gx
-                if (gx > maxX) maxX = gx
-                if (gy < minY) minY = gy
-                if (gy > maxY) maxY = gy
+                val gx = cur % mw; val gy = cur / mw
+                if (gx < minX) minX = gx; if (gx > maxX) maxX = gx
+                if (gy < minY) minY = gy; if (gy > maxY) maxY = gy
 
                 if (gx > 0 && grayMask[cur - 1] && !visited[cur - 1]) { visited[cur - 1] = true; queue[qt++] = cur - 1 }
                 if (gx + 1 < mw && grayMask[cur + 1] && !visited[cur + 1]) { visited[cur + 1] = true; queue[qt++] = cur + 1 }
@@ -731,7 +905,7 @@ object TileSolver {
                 if (gy + 1 < mh && grayMask[cur + mw] && !visited[cur + mw]) { visited[cur + mw] = true; queue[qt++] = cur + mw }
             }
 
-            if (qt < 30) continue
+            if (qt < 28) continue
             val boxW = (maxX - minX + 1) * step
             val boxH = (maxY - minY + 1) * step
             if (boxW < minW || boxH < minH || boxW > estW * 1.55f || boxH > estH * 1.45f) continue
@@ -743,7 +917,6 @@ object TileSolver {
                 (rT + maxY * step + step).toFloat()
             )
 
-            // Xác định danh sách các thẻ sáng đang đè lên thẻ xám này
             val blockers = ArrayList<TileItem>(4)
             val expL = RectF(
                 lRect.left - estW * 0.16f,
@@ -755,9 +928,7 @@ object TileSolver {
                 if (RectF.intersects(expL, t.rect)) {
                     val ovX = (min(lRect.right, t.rect.right) - max(lRect.left, t.rect.left)) / min(lRect.width(), t.rect.width()).coerceAtLeast(1f)
                     val ovY = (min(lRect.bottom, t.rect.bottom) - max(lRect.top, t.rect.top)) / min(lRect.height(), t.rect.height()).coerceAtLeast(1f)
-                    if (ovX >= 0.32f || ovY >= 0.32f) {
-                        blockers.add(t)
-                    }
+                    if (ovX >= 0.30f || ovY >= 0.30f) blockers.add(t)
                 }
             }
             if (blockers.isEmpty()) continue
@@ -765,7 +936,6 @@ object TileSolver {
             var predGroup = -1
             var predConf = 0f
 
-            // So khớp X-Ray nếu bật và có ít nhất 2 nhóm sáng để đối chiếu
             if (xrayEnabled && groupTemplates.isNotEmpty() && boxW >= estW * 0.62f && boxH >= estH * 0.24f) {
                 val mainBlocker = blockers.minBy { hypot((it.cx - lRect.centerX()).toDouble(), (it.cy - lRect.centerY()).toDouble()) }
                 val side = when {
@@ -775,7 +945,6 @@ object TileSolver {
                     else -> SIDE_RIGHT
                 }
 
-                // Ước lượng màu nền xám của thẻ bị đè (nhóm pixel ít màu sáng nhất bên trong lRect) để tăng sáng về trắng 246
                 val grayRs = ArrayList<Int>(40); val grayGs = ArrayList<Int>(40); val grayBs = ArrayList<Int>(40)
                 val sx0 = (lRect.left + lRect.width() * 0.08f - rL).toInt().coerceIn(0, bw - 1)
                 val sx1 = (lRect.right - lRect.width() * 0.08f - rL).toInt().coerceIn(sx0, bw - 1)
@@ -804,31 +973,14 @@ object TileSolver {
                     val gainG = (246f / gG).coerceIn(1.15f, 2.55f)
                     val gainB = (246f / gB).coerceIn(1.15f, 2.55f)
 
-                    // Xác định vùng lưới [gRow0..gRow1] x [gCol0..gCol1] trên bản mẫu 16x16 tương ứng với phần thẻ đang lộ
                     val visFracY = (lRect.height() / estH).coerceIn(0.24f, 0.85f)
                     val visFracX = (lRect.width() / estW).coerceIn(0.24f, 0.85f)
                     val gRow0: Int; val gRow1: Int; val gCol0: Int; val gCol1: Int
                     when (side) {
-                        SIDE_TOP -> {
-                            gRow0 = 0
-                            gRow1 = (visFracY * G).toInt().coerceIn(4, G - 1)
-                            gCol0 = 1; gCol1 = G - 2
-                        }
-                        SIDE_BOTTOM -> {
-                            gRow1 = G - 1
-                            gRow0 = (G - 1 - (visFracY * G).toInt()).coerceIn(0, G - 5)
-                            gCol0 = 1; gCol1 = G - 2
-                        }
-                        SIDE_LEFT -> {
-                            gRow0 = 1; gRow1 = G - 2
-                            gCol0 = 0
-                            gCol1 = (visFracX * G).toInt().coerceIn(4, G - 1)
-                        }
-                        else -> {
-                            gRow0 = 1; gRow1 = G - 2
-                            gCol1 = G - 1
-                            gCol0 = (G - 1 - (visFracX * G).toInt()).coerceIn(0, G - 5)
-                        }
+                        SIDE_TOP -> { gRow0 = 0; gRow1 = (visFracY * G).toInt().coerceIn(4, G - 1); gCol0 = 1; gCol1 = G - 2 }
+                        SIDE_BOTTOM -> { gRow1 = G - 1; gRow0 = (G - 1 - (visFracY * G).toInt()).coerceIn(0, G - 5); gCol0 = 1; gCol1 = G - 2 }
+                        SIDE_LEFT -> { gRow0 = 1; gRow1 = G - 2; gCol0 = 0; gCol1 = (visFracX * G).toInt().coerceIn(4, G - 1) }
+                        else -> { gRow0 = 1; gRow1 = G - 2; gCol1 = G - 1; gCol0 = (G - 1 - (visFracX * G).toInt()).coerceIn(0, G - 5) }
                     }
 
                     val rowsN = gRow1 - gRow0 + 1
@@ -859,10 +1011,7 @@ object TileSolver {
                             pR[idx] = br / 255f; pG[idx] = bg / 255f; pB[idx] = bb / 255f
                             val lum = 0.299f * br + 0.587f * bg + 0.114f * bb
                             val ch = max(br, max(bg, bb)) - min(br, min(bg, bb))
-                            if (lum < 216f || ch > 32f) {
-                                pFg[idx] = true
-                                pFgCnt++
-                            }
+                            if (lum < 216f || ch > 32f) { pFg[idx] = true; pFgCnt++ }
                         }
                     }
 
@@ -881,12 +1030,9 @@ object TileSolver {
                                         for (rx in 0 until colsN) {
                                             val tx = gCol0 + rx + dx
                                             if (tx !in 0 until G) continue
-                                            val pi = ry * colsN + rx
-                                            val ti = ty * G + tx
+                                            val pi = ry * colsN + rx; val ti = ty * G + tx
                                             if (pFg[pi] || tFg[ti]) {
-                                                val dr = pR[pi] - tR[ti]
-                                                val dg = pG[pi] - tG[ti]
-                                                val db = pB[pi] - tB[ti]
+                                                val dr = pR[pi] - tR[ti]; val dg = pG[pi] - tG[ti]; val db = pB[pi] - tB[ti]
                                                 dSum += sqrt(dr * dr + dg * dg + db * db)
                                                 uCnt++
                                             }
@@ -898,16 +1044,11 @@ object TileSolver {
                                     }
                                 }
                             }
-                            if (bestShiftD < bestD) {
-                                secondD = bestD
-                                bestD = bestShiftD
-                                bestG = gIdx
-                            } else if (bestShiftD < secondD) {
-                                secondD = bestShiftD
-                            }
+                            if (bestShiftD < bestD) { secondD = bestD; bestD = bestShiftD; bestG = gIdx }
+                            else if (bestShiftD < secondD) secondD = bestShiftD
                         }
 
-                        if (bestG >= 0 && bestD <= 0.34f && (secondD - bestD >= 0.022f || groupTemplates.size == 1)) {
+                        if (bestG >= 0 && bestD <= 0.33f && (secondD - bestD >= 0.025f || groupTemplates.size == 1)) {
                             predGroup = bestG
                             predConf = ((0.38f - bestD) / 0.25f).coerceIn(0.45f, 0.95f)
                         }
@@ -915,17 +1056,8 @@ object TileSolver {
                 }
             }
 
-            lockedList.add(
-                LockedTileItem(
-                    id = lockId++,
-                    rect = lRect,
-                    blockerIds = blockers.map { it.id },
-                    predictedGroupId = predGroup,
-                    confidence = predConf
-                )
-            )
+            lockedList.add(LockedTileItem(lockId++, lRect, blockers.map { it.id }, predGroup, predConf))
         }
-
         return lockedList
     }
 
@@ -947,46 +1079,77 @@ object TileSolver {
         rA.sort(); gA.sort(); bA.sort()
         val bgR = rA[12]; val bgG = gA[12]; val bgB = bA[12]
 
-        val boardTiles = detectWhiteTilesInRegion(bmp, boardRect, false, w, bgR, bgG, bgB, 0)
-        val trayTiles = detectWhiteTilesInRegion(bmp, trayRect, true, w, bgR, bgG, bgB, boardTiles.size)
+        val boardTiles = detectBoardTopTiles(bmp, boardRect, trayRect, bgR, bgG, bgB)
+        val trayTiles = detectExactTraySlots(bmp, trayRect, boardTiles.size)
 
-        val all = ArrayList<TileItem>(boardTiles.size + trayTiles.size)
-        all.addAll(boardTiles)
-        all.addAll(trayTiles)
-
-        if (all.isEmpty()) return TileScan(emptyList(), emptyList(), emptyList(), 0)
-
-        val n = all.size
-        val dist = Array(n) { FloatArray(n) }
-        for (i in 0 until n) {
-            for (j in i + 1 until n) {
-                val d = iconDistance(all[i].sig, all[j].sig)
-                dist[i][j] = d
-                dist[j][i] = d
+        // Phát hiện màn hình xám mất màu của GAME OVER để dừng AUTO kịp thời
+        if (boardTiles.size >= 4) {
+            val avgCh = boardTiles.map { it.sig.avgChroma }.average()
+            val bgCh = max(bgR, max(bgG, bgB)) - min(bgR, min(bgG, bgB))
+            if (avgCh < 12.0 && bgCh < 16) {
+                return TileScan(boardTiles, trayTiles, emptyList(), 0, isGameOverDim = true)
             }
         }
 
-        val clusters = ArrayList<MutableList<Int>>(n)
-        for (i in 0 until n) clusters.add(mutableListOf(i))
+        if (boardTiles.isEmpty() && trayTiles.isEmpty()) {
+            return TileScan(emptyList(), emptyList(), emptyList(), 0)
+        }
 
         val thresh = cfg.matchThreshold
-        while (clusters.size > 1) {
+
+        // PHA 1: Gom cụm thẻ BÀN trước (vì mọi thẻ bàn cùng độ phân giải -> chuẩn xác nhất)
+        val bN = boardTiles.size
+        val bDist = Array(bN) { FloatArray(bN) }
+        for (i in 0 until bN) {
+            for (j in i + 1 until bN) {
+                val d = iconDistance(boardTiles[i].sig, boardTiles[j].sig)
+                bDist[i][j] = d; bDist[j][i] = d
+            }
+        }
+        val clusters = ArrayList<MutableList<TileItem>>(bN + trayTiles.size)
+        val bClusters = ArrayList<MutableList<Int>>(bN)
+        for (i in 0 until bN) bClusters.add(mutableListOf(i))
+
+        while (bClusters.size > 1) {
             var bestA = -1; var bestB = -1; var bestMaxD = Float.MAX_VALUE
-            for (i in clusters.indices) {
-                for (j in i + 1 until clusters.size) {
-                    var maxPairD = 0f
-                    for (u in clusters[i]) {
-                        for (v in clusters[j]) {
-                            if (dist[u][v] > maxPairD) maxPairD = dist[u][v]
-                        }
-                    }
-                    if (maxPairD < bestMaxD) { bestMaxD = maxPairD; bestA = i; bestB = j }
+            for (i in bClusters.indices) {
+                for (j in i + 1 until bClusters.size) {
+                    var maxD = 0f
+                    for (u in bClusters[i]) for (v in bClusters[j]) if (bDist[u][v] > maxD) maxD = bDist[u][v]
+                    if (maxD < bestMaxD) { bestMaxD = maxD; bestA = i; bestB = j }
                 }
             }
             if (bestA >= 0 && bestMaxD <= thresh) {
-                clusters[bestA].addAll(clusters[bestB])
-                clusters.removeAt(bestB)
+                bClusters[bestA].addAll(bClusters[bestB])
+                bClusters.removeAt(bestB)
             } else break
+        }
+        for (cl in bClusters) clusters.add(cl.map { boardTiles[it] }.toMutableList())
+
+        // PHA 2: Gán từng thẻ KHAY vào cụm bàn khớp nhất (cho phép dung sai nhỏ +0.035 vì thẻ khay bị thu nhỏ nhẹ)
+        val trayThresh = (thresh + 0.035f).coerceAtMost(0.46f)
+        for (tt in trayTiles) {
+            var bestClIdx = -1
+            var bestMeanD = Float.MAX_VALUE
+            for (cIdx in clusters.indices) {
+                var sumD = 0f
+                var maxD = 0f
+                for (member in clusters[cIdx]) {
+                    val d = iconDistance(tt.sig, member.sig)
+                    sumD += d
+                    if (d > maxD) maxD = d
+                }
+                val meanD = sumD / clusters[cIdx].size
+                if (maxD <= trayThresh + 0.04f && meanD < bestMeanD) {
+                    bestMeanD = meanD
+                    bestClIdx = cIdx
+                }
+            }
+            if (bestClIdx >= 0 && bestMeanD <= trayThresh) {
+                clusters[bestClIdx].add(tt)
+            } else {
+                clusters.add(mutableListOf(tt))
+            }
         }
 
         clusters.sortByDescending { it.size }
@@ -996,13 +1159,10 @@ object TileSolver {
         for ((gIdx, cl) in clusters.withIndex()) {
             val avgR = FloatArray(G2); val avgG = FloatArray(G2); val avgB = FloatArray(G2)
             val fgVotes = IntArray(G2)
-            for (itemIdx in cl) {
-                val it = all[itemIdx]
+            for (it in cl) {
                 it.groupId = gIdx
                 for (p in 0 until G2) {
-                    avgR[p] += it.sig.fullR[p]
-                    avgG[p] += it.sig.fullG[p]
-                    avgB[p] += it.sig.fullB[p]
+                    avgR[p] += it.sig.fullR[p]; avgG[p] += it.sig.fullG[p]; avgB[p] += it.sig.fullB[p]
                     if (it.sig.fullFg[p]) fgVotes[p]++
                 }
             }
@@ -1020,7 +1180,7 @@ object TileSolver {
             bmp, boardRect, boardTiles, groupTemplates, groupFgMasks, bgR, bgG, bgB, cfg.xrayEnabled
         )
 
-        return TileScan(boardTiles, trayTiles, lockedTiles, clusters.size)
+        return TileScan(boardTiles, trayTiles, lockedTiles, clusters.size, isGameOverDim = false)
     }
 
     fun groupLabel(groupId: Int): String {
@@ -1031,9 +1191,9 @@ object TileSolver {
     }
 
     private data class SearchState(
-        val boardMask: Long,          // bit=1 nếu thẻ bàn [0..bN-1] vẫn còn trên bàn
-        val lockedRemMask: Long,      // bit=1 nếu thẻ X-Ray [0..lN-1] chưa bị bấm
-        val trayCounts: ByteArray,    // số thẻ mỗi nhóm đang nằm trong khay (0..2)
+        val boardMask: Long,
+        val lockedRemMask: Long,
+        val trayCounts: ByteArray,
         val trayUsed: Int,
         val clears: Int,
         val xrayClears: Int,
@@ -1041,11 +1201,11 @@ object TileSolver {
         val depthScoreSum: Int,
         val maxTrayPeak: Int,
         val steps: Int,
-        val moveSeq: IntArray,        // danh sách chỉ số thẻ bàn (< bN) hoặc thẻ X-Ray (>= bN)
+        val moveSeq: IntArray,
         val evalScore: Double
     )
 
-    // BỘ NÃO BEAM SEARCH NHÌN TRƯỚC 9-12 NƯỚC + X-RAY PEEKING + CHỐNG KẸT KHAY
+    // BỘ NÃO v100.0: Beam Search 15 nước (96 nhánh) + Phạt mũ khay lẻ + Layer-Peel + Xuất chuỗi Burst liên thanh
     fun findBestTap(
         scan: TileScan,
         cfg: ConfigStore,
@@ -1054,7 +1214,7 @@ object TileSolver {
         val rawBoard = scan.boardTiles.filter { t ->
             !failedTapKeys.contains(Pair((t.cx / 28f).toInt(), (t.cy / 28f).toInt()))
         }
-        if (rawBoard.isEmpty()) return TileMove(null, emptyList(), 0, "Không có thẻ bấm được")
+        if (rawBoard.isEmpty()) return TileMove(null, emptyList(), emptyList(), 0, "Không có thẻ bấm được")
 
         val gCount = scan.groupCount.coerceAtLeast(1)
         val initTrayCounts = ByteArray(gCount)
@@ -1064,11 +1224,11 @@ object TileSolver {
         val initTrayUsed = scan.trayTiles.size
         val freeSlots = (7 - initTrayUsed).coerceAtLeast(0)
 
-        // Kiểm tra bảo vệ khay 6/7 ngay lập tức: không có thẻ nào ăn ngay được bộ 3 thì DỪNG AN TOÀN
         val hasInstantClear = rawBoard.any { t -> t.groupId in 0 until gCount && initTrayCounts[t.groupId] >= 2 }
         if (freeSlots <= 1 && !hasInstantClear && cfg.safeStopAtSix) {
             return TileMove(
                 tile = null,
+                burstTiles = emptyList(),
                 plannedSequence = emptyList(),
                 plannedClears = 0,
                 reason = "⚠ Khay 6/7 không có cặp ăn — DỪNG AN TOÀN (bấm Trộn/Đẩy)!",
@@ -1076,11 +1236,10 @@ object TileSolver {
             )
         }
 
-        // Giới hạn tối đa 60 thẻ bàn & 60 thẻ X-Ray cho bitmask 64-bit
         val board = if (rawBoard.size <= 60) rawBoard else {
             rawBoard.sortedByDescending { t ->
                 val tc = if (t.groupId in 0 until gCount) initTrayCounts[t.groupId].toInt() else 0
-                tc * 50 + t.underlapScore * 10
+                tc * 60 + t.underlapScore * 12
             }.take(60)
         }
         val bN = board.size
@@ -1090,7 +1249,7 @@ object TileSolver {
         val locked = scan.lockedTiles.take(60)
         val lN = locked.size
         val lockedBlockerMask = LongArray(lN)
-        val boardUnlockImpact = LongArray(bN) // bit lIdx = 1 nếu thẻ bàn i đang đè lên thẻ xám lIdx
+        val boardUnlockImpact = LongArray(bN)
 
         for (lIdx in 0 until lN) {
             var bm = 0L
@@ -1104,7 +1263,7 @@ object TileSolver {
             lockedBlockerMask[lIdx] = bm
         }
 
-        val initBoardMask = if (bN == 64) -1L else (1L shl bN) - 1L
+        val initBoardMask = (1L shl bN) - 1L
         val initLockedMask = if (lN == 0) 0L else (1L shl lN) - 1L
 
         fun evaluateState(
@@ -1119,9 +1278,8 @@ object TileSolver {
             maxPeak: Int,
             steps: Int
         ): Double {
-            var distinctSingle = 0
-            var distinctPair = 0
-            var trappedPairs = 0
+            var distinctGroupsInTray = 0
+            var orphanInTray = 0
             var futureTriples = 0
 
             val remBoardByG = IntArray(gCount)
@@ -1147,59 +1305,56 @@ object TileSolver {
             for (g in 0 until gCount) {
                 val tc = tCounts[g].toInt()
                 val avail = remBoardByG[g] + remXrayByG[g]
-                if (tc + avail >= 3) futureTriples += (tc + avail) / 3
-                if (tc == 1) {
-                    distinctSingle++
-                    if (avail == 0) trappedPairs++
-                } else if (tc == 2) {
-                    distinctPair++
-                    if (avail == 0) trappedPairs += 2
+                val tot = tc + avail
+                if (tot >= 3) futureTriples += tot / 3
+                if (tc > 0) {
+                    distinctGroupsInTray++
+                    // Phạt nặng nếu nhét vào khay mà trên bàn + X-Ray không đủ 3 để ăn
+                    if (tot < 3) orphanInTray += (3 - tot) * tc
                 }
             }
 
-            val emptyTrayBonus = if (tUsed == 0 && clears > 0) 42.0 else 0.0
-            val boardClearedBonus = if (bMask == 0L && tUsed == 0) 350.0 else 0.0
+            // Phạt theo hàm mũ số loại thẻ lẻ khác nhau đang chiếm khay -> chặn triệt để kiểu đánh bừa 5-6 loại!
+            val clutterPen = when (distinctGroupsInTray) {
+                0 -> 0.0
+                1 -> -12.0
+                2 -> -38.0
+                3 -> -96.0
+                4 -> -230.0
+                else -> -580.0
+            }
             val peakPen = when {
-                maxPeak >= 6 -> -210.0
-                maxPeak == 5 -> -55.0
-                maxPeak == 4 -> -16.0
+                maxPeak >= 6 -> -260.0
+                maxPeak == 5 -> -70.0
+                maxPeak == 4 -> -18.0
                 else -> 0.0
             }
+            val emptyTrayBonus = if (tUsed == 0 && clears > 0) 65.0 else 0.0
+            val boardClearedBonus = if (bMask == 0L && tUsed == 0) 500.0 else 0.0
 
-            return clears * 195.0 -
-                xrayClears * 18.0 + // vẫn quý X-Ray clear nhưng ưu tiên nhẹ clear 100% chắc chắn trên bàn khi bằng điểm
+            return clears * 240.0 -
+                xrayClears * 20.0 +
                 boardClearedBonus +
                 emptyTrayBonus +
-                unknownUnlocks * 26.0 +
-                unlockedKnownCount * 14.0 +
-                futureTriples * 18.0 +
-                depthSum * 3.8 +
+                unknownUnlocks * 30.0 +
+                unlockedKnownCount * 16.0 +
+                futureTriples * 22.0 +
+                depthSum * 5.2 +
+                clutterPen +
                 peakPen -
-                tUsed * tUsed * 6.8 -
-                distinctSingle * 25.0 -
-                distinctPair * 9.0 -
-                trappedPairs * 75.0 -
-                steps * 1.4
+                tUsed * tUsed * 7.5 -
+                orphanInTray * 85.0 -
+                steps * 1.2
         }
 
-        val maxDepth = cfg.lookaheadDepth.coerceIn(3, 12)
-        val beamWidth = 42
+        val maxDepth = cfg.lookaheadDepth.coerceIn(6, 18)
+        val beamWidth = 96
 
         val rootEval = evaluateState(initBoardMask, initLockedMask, initTrayCounts, initTrayUsed, 0, 0, 0, 0, initTrayUsed, 0)
         var beam = listOf(
             SearchState(
-                boardMask = initBoardMask,
-                lockedRemMask = initLockedMask,
-                trayCounts = initTrayCounts,
-                trayUsed = initTrayUsed,
-                clears = 0,
-                xrayClears = 0,
-                unknownUnlocks = 0,
-                depthScoreSum = 0,
-                maxTrayPeak = initTrayUsed,
-                steps = 0,
-                moveSeq = IntArray(0),
-                evalScore = rootEval
+                initBoardMask, initLockedMask, initTrayCounts, initTrayUsed,
+                0, 0, 0, 0, initTrayUsed, 0, IntArray(0), rootEval
             )
         )
 
@@ -1212,7 +1367,6 @@ object TileSolver {
             for (st in beam) {
                 if (st.boardMask == 0L && st.lockedRemMask == 0L) continue
 
-                // 1. Chọn ứng viên thẻ BÀN (loại trùng các thẻ cùng nhóm & cùng tác động mở khóa để tìm cực sâu!)
                 val bestPerGroupImpact = HashMap<Long, Int>(16)
                 for (bi in 0 until bN) {
                     if (((st.boardMask ushr bi) and 1L) == 0L) continue
@@ -1234,7 +1388,7 @@ object TileSolver {
                     val newTray = st.trayCounts.clone()
                     var newUsed = st.trayUsed + 1
                     var newClears = st.clears
-                    var newPeak = max(st.maxTrayPeak, newUsed)
+                    val newPeak = max(st.maxTrayPeak, newUsed)
 
                     if (newTray[g].toInt() + 1 >= 3) {
                         newTray[g] = 0
@@ -1243,9 +1397,8 @@ object TileSolver {
                     } else {
                         newTray[g] = (newTray[g] + 1).toByte()
                     }
-                    if (newUsed >= 7) continue // Chết khay -> loại ngay!
+                    if (newUsed >= 7) continue
 
-                    // Đếm xem nước này vừa mở khóa thêm bao nhiêu thẻ xám mới
                     var newlyUnknown = 0
                     val affected = boardUnlockImpact[bi] and st.lockedRemMask
                     if (affected != 0L) {
@@ -1277,12 +1430,9 @@ object TileSolver {
                         newClears, st.xrayClears, newUnk, newDepthSum, newPeak, ply, newSeq, ev
                     )
                     nextCandidates.add(child)
-                    if (bestTerminal == null || child.evalScore > bestTerminal.evalScore) {
-                        bestTerminal = child
-                    }
+                    if (bestTerminal == null || child.evalScore > bestTerminal.evalScore) bestTerminal = child
                 }
 
-                // 2. Mở rộng thêm các thẻ X-RAY đã được giải phóng hoàn toàn trong các bước trước (chỉ từ ply >= 2)
                 if (ply >= 2 && lN > 0) {
                     val usedXrayGroup = BooleanArray(gCount)
                     for (l in 0 until lN) {
@@ -1290,7 +1440,7 @@ object TileSolver {
                         val lg = locked[l].predictedGroupId
                         if (lg !in 0 until gCount || usedXrayGroup[lg]) continue
                         val bm = lockedBlockerMask[l]
-                        if (bm == 0L || (st.boardMask and bm) != 0L) continue // vẫn còn thẻ đè lên nó
+                        if (bm == 0L || (st.boardMask and bm) != 0L) continue
 
                         usedXrayGroup[lg] = true
                         val newLockedMask = st.lockedRemMask and (1L shl l).inv()
@@ -1326,9 +1476,7 @@ object TileSolver {
                             newClears, newXrayClears, st.unknownUnlocks, st.depthScoreSum, newPeak, ply, newSeq, ev
                         )
                         nextCandidates.add(child)
-                        if (bestTerminal == null || child.evalScore > bestTerminal.evalScore) {
-                            bestTerminal = child
-                        }
+                        if (bestTerminal == null || child.evalScore > bestTerminal.evalScore) bestTerminal = child
                     }
                 }
             }
@@ -1340,15 +1488,14 @@ object TileSolver {
 
         val chosenState = bestTerminal ?: beam.firstOrNull()
         if (chosenState == null || chosenState.moveSeq.isEmpty()) {
-            // Fallback an toàn cuối cùng: bấm thẻ có độ sâu cao nhất
             val fb = board.maxBy { it.underlapScore }
-            return TileMove(fb, listOf(fb), 0, "🔍 Mở thẻ [${groupLabel(fb.groupId)}]")
+            return TileMove(fb, listOf(fb), listOf(fb), 0, "🔍 Mở thẻ [${groupLabel(fb.groupId)}]")
         }
 
-        val firstIdx = chosenState.moveSeq[0]
-        val firstTile = board[firstIdx.coerceIn(0, bN - 1)]
+        val firstIdx = chosenState.moveSeq[0].coerceIn(0, bN - 1)
+        val firstTile = board[firstIdx]
 
-        // Lấy tối đa 4 thẻ bàn đầu tiên trong chuỗi kế hoạch để vẽ ① -> ② -> ③ lên HUD
+        // Trích xuất chuỗi kế hoạch để vẽ HUD ① -> ② -> ③ -> ④
         val plannedBoardTiles = ArrayList<TileItem>(4)
         for (idx in chosenState.moveSeq) {
             if (idx in 0 until bN) {
@@ -1357,21 +1504,40 @@ object TileSolver {
             }
         }
 
-        val gLbl = groupLabel(firstTile.groupId)
-        val reason = when {
-            initTrayCounts[firstTile.groupId] >= 2 ->
-                "🔥 Ăn ngay [$gLbl] (Chuỗi ${chosenState.clears} bộ)"
-            chosenState.clears >= 2 ->
-                "🧠 Combo ${chosenState.clears} bộ → [$gLbl]"
-            chosenState.clears == 1 && chosenState.xrayClears > 0 ->
-                "👁 X-Ray mở ăn [$gLbl]"
-            chosenState.clears == 1 ->
-                "✅ Ghép bộ [$gLbl]"
-            else ->
-                "🔍 Đào mở sâu [$gLbl]"
+        // Trích xuất chuỗi BẮN LIÊN THANH (Burst) khi bộ 3 chắc chắn ăn ngay (2 hoặc 3 thẻ lớp trên cùng loại!)
+        val burst = ArrayList<TileItem>(3)
+        burst.add(firstTile)
+        if (cfg.burstEnabled) {
+            val g0 = firstTile.groupId
+            val needCount = (3 - initTrayCounts[g0].toInt()).coerceIn(1, 3)
+            if (needCount in 2..3 && initTrayUsed + needCount <= 6) {
+                var validBurst = true
+                for (k in 1 until needCount) {
+                    if (k >= chosenState.moveSeq.size) { validBurst = false; break }
+                    val nxtIdx = chosenState.moveSeq[k]
+                    if (nxtIdx !in 0 until bN || board[nxtIdx].groupId != g0) {
+                        validBurst = false; break
+                    }
+                    burst.add(board[nxtIdx])
+                }
+                if (!validBurst) {
+                    burst.clear()
+                    burst.add(firstTile)
+                }
+            }
         }
 
-        return TileMove(firstTile, plannedBoardTiles, chosenState.clears, reason)
+        val gLbl = groupLabel(firstTile.groupId)
+        val reason = when {
+            burst.size >= 2 -> "⚡ Bắn ${burst.size}x [$gLbl] ăn bộ (Chuỗi ${chosenState.clears})"
+            initTrayCounts[firstTile.groupId] >= 2 -> "🔥 Ăn ngay [$gLbl] (Chuỗi ${chosenState.clears})"
+            chosenState.clears >= 2 -> "🧠 Combo ${chosenState.clears} bộ → [$gLbl]"
+            chosenState.clears == 1 && chosenState.xrayClears > 0 -> "👁 X-Ray mở ăn [$gLbl]"
+            chosenState.clears == 1 -> "✅ Ghép bộ [$gLbl]"
+            else -> "🔍 Bóc tầng sâu [$gLbl]"
+        }
+
+        return TileMove(firstTile, burst, plannedBoardTiles, chosenState.clears, reason)
     }
 
     fun findNextButton(bmp: Bitmap): Pair<Float, Float>? {

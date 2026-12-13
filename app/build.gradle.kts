@@ -11,8 +11,8 @@ android {
         applicationId = "com.thp.tileauto"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "2.0"
+        versionCode = 100
+        versionName = "100.0"
     }
 
     buildTypes {

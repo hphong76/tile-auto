@@ -22,6 +22,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.MotionEvent
@@ -75,7 +76,11 @@ class OverlayService : Service() {
     @Volatile private var autoSoiRunning = false
     @Volatile private var busyWorker = false
 
-    private val failedTaps = mutableSetOf<Pair<Int, Int>>()
+    // Blacklist thẻ không phản hồi có tự hết hạn sau 5 giây + nhớ thẻ vừa bấm để phát hiện kẹt ngay lượt sau (không cần quét kép!)
+    private val failedTapsUntil = HashMap<Pair<Int, Int>, Long>()
+    private var lastTappedKey: Pair<Int, Int>? = null
+    private var lastBoardCount = -1
+    private var lastTrayCount = -1
     private var emptyBoardTicks = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -107,11 +112,11 @@ class OverlayService : Service() {
         val chId = "tileauto_ch"
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.createNotificationChannel(
-            NotificationChannel(chId, "TileAuto v2.0 Service", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(chId, "TileAuto v100 Service", NotificationManager.IMPORTANCE_LOW)
         )
         val notif = Notification.Builder(this, chId)
-            .setContentTitle("TileAuto v2.0 • Match-3 AI")
-            .setContentText("Đang chạy thanh điều khiển nổi & nhận diện thẻ")
+            .setContentTitle("TileAuto v100 • Superhuman Turbo AI")
+            .setContentText("Lookahead 15 nước + Bắn liên thanh bộ 3 + X-Ray")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .build()
 
@@ -176,7 +181,7 @@ class OverlayService : Service() {
         imageReader?.setOnImageAvailableListener({ reader ->
             val img = try { reader.acquireLatestImage() } catch (_: Exception) { null } ?: return@setOnImageAvailableListener
             val now = System.currentTimeMillis()
-            if (!urgentCapture && now - lastFrameTick < 25L) {
+            if (!urgentCapture && now - lastFrameTick < 22L) {
                 img.close()
                 return@setOnImageAvailableListener
             }
@@ -233,8 +238,9 @@ class OverlayService : Service() {
     private fun updateHeaderText() {
         val lockIcon = if (cfg.autoSyncFrame) "🔄" else "🔒"
         val thStr = "%.2f".format(cfg.matchThreshold)
+        val bTag = if (cfg.burstEnabled) "⚡" else ""
         mainHandler.post {
-            headerText?.text = "🧠 TILE v2.0 $lockIcon Sâu:${cfg.lookaheadDepth} Ng:$thStr"
+            headerText?.text = "🚀 TILE v100 $bTag$lockIcon Sâu:${cfg.lookaheadDepth} Ng:$thStr"
         }
     }
 
@@ -251,7 +257,7 @@ class OverlayService : Service() {
         if (delta > 16f) {
             cfg.boardRect = det.boardRect
             cfg.trayRect = det.trayRect
-            failedTaps.clear()
+            failedTapsUntil.clear()
             return true
         }
         return false
@@ -267,8 +273,15 @@ class OverlayService : Service() {
         return ovB || ovT
     }
 
+    // Chụp siêu nhanh: nếu HUD & thanh nổi không che game thì lấy thẳng khung hình mới nhất (~5ms!)
     private fun captureCleanSnapshot(forceHideBar: Boolean = false): Bitmap? {
         val hideBar = forceHideBar || barOverlapsGame()
+        val hudVisible = hudView?.visibility == View.VISIBLE
+
+        if (!hideBar && !hudVisible) {
+            return getSnapshotCopy()
+        }
+
         urgentCapture = true
         try {
             val seqBefore = frameSeq
@@ -278,33 +291,18 @@ class OverlayService : Service() {
                 if (hideBar) barView?.visibility = View.GONE
                 latch.countDown()
             }
-            latch.await(120L, TimeUnit.MILLISECONDS)
+            latch.await(110L, TimeUnit.MILLISECONDS)
 
             var waited = 0
-            while (frameSeq == seqBefore && waited < 200) {
-                Thread.sleep(20L)
-                waited += 20
+            while (frameSeq == seqBefore && waited < 170) {
+                Thread.sleep(15L)
+                waited += 15
             }
-            Thread.sleep(25L)
+            Thread.sleep(18L)
             return getSnapshotCopy()
         } finally {
             urgentCapture = false
         }
-    }
-
-    private fun captureStableCleanSnapshot(): Bitmap? {
-        var prev = captureCleanSnapshot(forceHideBar = false) ?: return null
-        for (i in 0 until 2) {
-            Thread.sleep(115L)
-            val curr = getSnapshotCopy() ?: return prev
-            if (TileSolver.isFrameStable(prev, curr, cfg.boardRect, cfg.trayRect)) {
-                prev.recycle()
-                return curr
-            }
-            prev.recycle()
-            prev = curr
-        }
-        return prev
     }
 
     private fun updateKeepScreenOn() {
@@ -358,21 +356,21 @@ class OverlayService : Service() {
             orientation = LinearLayout.VERTICAL
             setPadding(12, 10, 12, 10)
             background = GradientDrawable().apply {
-                setColor(Color.argb(242, 16, 24, 34))
+                setColor(Color.argb(242, 14, 22, 34))
                 cornerRadius = 22f
-                setStroke(3, Color.rgb(110, 245, 165))
+                setStroke(3, Color.rgb(95, 245, 255))
             }
         }
 
         val header = TextView(this).apply {
-            text = "🧠 TILE v2.0 🔒 Sâu:${cfg.lookaheadDepth} Ng:${"%.2f".format(cfg.matchThreshold)}"
-            setTextColor(Color.rgb(120, 250, 175))
+            text = "🚀 TILE v100 ⚡🔒 Sâu:${cfg.lookaheadDepth} Ng:${"%.2f".format(cfg.matchThreshold)}"
+            setTextColor(Color.rgb(100, 245, 255))
             textSize = 10.5f
         }
         headerText = header
 
         statusText = TextView(this).apply {
-            text = "Bấm 🎯 TỰ CĂN khi vào màn rồi bấm SOI / AUTO!"
+            text = "v100 Turbo AI sẵn sàng! Bấm 🎯 TỰ CĂN rồi SOI / AUTO."
             setTextColor(Color.rgb(225, 245, 255))
             textSize = 10.5f
         }
@@ -403,10 +401,17 @@ class OverlayService : Service() {
                 btnAutoSoi?.text = "👁 A-SOI"
                 btnAuto?.text = "⏹ DỪNG"
                 setSettledHudSnapshot(null)
-                failedTaps.clear()
+                failedTapsUntil.clear()
+                lastTappedKey = null
+                lastBoardCount = -1
+                lastTrayCount = -1
                 emptyBoardTicks = 0
+                if (cfg.turboAutoNoHud) {
+                    hudView?.visibility = View.GONE
+                    hudView?.clearAnalysis()
+                }
                 updateKeepScreenOn()
-                updateStatus("🍓 TileAuto đang tự ghép 3 ô...")
+                updateStatus("🚀 v100 Turbo AI đang cày siêu tốc...")
                 runAutoLoop()
             } else {
                 btnAuto?.text = "▶ AUTO"
@@ -424,7 +429,7 @@ class OverlayService : Service() {
                 cfg.hudEnabled = true; btnHud?.text = "HUD"
                 setSettledHudSnapshot(null)
                 updateKeepScreenOn()
-                updateStatus("👁 A-SOI: đang gom nhóm các thẻ...")
+                updateStatus("👁 A-SOI: đang phân tích sâu 15 bước...")
                 startAutoSoiWatcher()
             } else {
                 btnAutoSoi?.text = "👁 A-SOI"
@@ -438,7 +443,7 @@ class OverlayService : Service() {
             if (!busyWorker) {
                 autoSoiRunning = false; btnAutoSoi?.text = "👁 A-SOI"
                 setSettledHudSnapshot(null)
-                executeSingleTap(isAuto = false)
+                executeAutoTurn(isAuto = false)
             }
         }
 
@@ -455,6 +460,20 @@ class OverlayService : Service() {
             btnAuto?.text = "▶ AUTO"; btnAutoSoi?.text = "👁 A-SOI"
             setSettledHudSnapshot(null); updateKeepScreenOn()
             openCalibration()
+        }
+
+        val btnNgDown = makeBtn("-Ng", Color.rgb(72, 88, 115)) {
+            cfg.matchThreshold = (cfg.matchThreshold - 0.02f).coerceIn(0.12f, 0.44f)
+            updateHeaderText()
+            updateStatus("Khắt khe hơn: Ngưỡng = ${"%.2f".format(cfg.matchThreshold)}")
+            if (!busyWorker && cfg.hudEnabled && !autoRunning) analyzeAndDrawHud("SOI")
+        }
+
+        val btnNgUp = makeBtn("+Ng", Color.rgb(72, 88, 115)) {
+            cfg.matchThreshold = (cfg.matchThreshold + 0.02f).coerceIn(0.12f, 0.44f)
+            updateHeaderText()
+            updateStatus("Thoáng hơn: Ngưỡng = ${"%.2f".format(cfg.matchThreshold)}")
+            if (!busyWorker && cfg.hudEnabled && !autoRunning) analyzeAndDrawHud("SOI")
         }
 
         btnHud = makeBtn(if (cfg.hudEnabled) "HUD" else "ẨN", Color.rgb(25, 130, 155)) {
@@ -477,19 +496,6 @@ class OverlayService : Service() {
         }
 
         row1.addView(btnAuto); row1.addView(btnAutoSoi); row1.addView(btnStep); row1.addView(btnScan)
-        val btnNgDown = makeBtn("-Ng", Color.rgb(72, 88, 115)) {
-            cfg.matchThreshold = (cfg.matchThreshold - 0.02f).coerceIn(0.12f, 0.44f)
-            updateHeaderText()
-            updateStatus("Khắt khe hơn: Ngưỡng = ${"%.2f".format(cfg.matchThreshold)}")
-            if (!busyWorker && cfg.hudEnabled && !autoRunning) analyzeAndDrawHud("SOI")
-        }
-        val btnNgUp = makeBtn("+Ng", Color.rgb(72, 88, 115)) {
-            cfg.matchThreshold = (cfg.matchThreshold + 0.02f).coerceIn(0.12f, 0.44f)
-            updateHeaderText()
-            updateStatus("Thoáng hơn: Ngưỡng = ${"%.2f".format(cfg.matchThreshold)}")
-            if (!busyWorker && cfg.hudEnabled && !autoRunning) analyzeAndDrawHud("SOI")
-        }
-
         row2.addView(btnAutoCalib); row2.addView(btnCalib); row2.addView(btnNgDown); row2.addView(btnNgUp); row2.addView(btnHud); row2.addView(btnClose)
         root.addView(header); root.addView(statusText); root.addView(row1); root.addView(row2)
 
@@ -543,7 +549,7 @@ class OverlayService : Service() {
                 }
                 cfg.boardRect = det.boardRect
                 cfg.trayRect = det.trayRect
-                failedTaps.clear()
+                failedTapsUntil.clear()
 
                 val scan = TileSolver.scanScreen(snap, cfg)
                 val mv = TileSolver.findBestTap(scan, cfg)
@@ -615,7 +621,7 @@ class OverlayService : Service() {
                 cfg.boardRect = calibView.boardRect
                 cfg.trayRect = calibView.trayRect
                 cfg.autoSyncFrame = false
-                failedTaps.clear()
+                failedTapsUntil.clear()
                 updateHeaderText()
                 closeCalibration()
                 analyzeAndDrawHud("🔒 KHUNG TAY")
@@ -685,7 +691,7 @@ class OverlayService : Service() {
         Thread {
             performAutoSoiRefresh()
             while (autoSoiRunning && !autoRunning) {
-                Thread.sleep(160L)
+                Thread.sleep(150L)
                 if (!autoSoiRunning || autoRunning) break
                 if (busyWorker) continue
 
@@ -699,8 +705,8 @@ class OverlayService : Service() {
                 if (changed < 3) { live.recycle(); continue }
 
                 var prev = live; var stableTicks = 0; var guard = 0
-                while (autoSoiRunning && !autoRunning && stableTicks < 2 && guard < 10) {
-                    Thread.sleep(115L); guard++
+                while (autoSoiRunning && !autoRunning && stableTicks < 2 && guard < 8) {
+                    Thread.sleep(95L); guard++
                     val cur = getSnapshotCopy() ?: break
                     val d = TileSolver.countChangedSamples(prev, cur, cfg.boardRect, cfg.trayRect)
                     prev.recycle(); prev = cur
@@ -733,8 +739,8 @@ class OverlayService : Service() {
                     updateStatus("👁 ${mv.reason} | Khay:${scan.trayTiles.size}/7")
                     drawLatch.countDown()
                 }
-                drawLatch.await(120L, TimeUnit.MILLISECONDS)
-                Thread.sleep(85L)
+                drawLatch.await(110L, TimeUnit.MILLISECONDS)
+                Thread.sleep(75L)
                 setSettledHudSnapshot(getSnapshotCopy())
             }
         } finally {
@@ -745,13 +751,14 @@ class OverlayService : Service() {
 
     private fun runAutoLoop() {
         if (!autoRunning) return
-        if (!busyWorker) executeSingleTap(isAuto = true)
+        if (!busyWorker) executeAutoTurn(isAuto = true)
     }
 
-    private fun executeSingleTap(isAuto: Boolean) {
+    // Luồng TURBO 1-QUÉT/LƯỢT + BẮN LIÊN THANH BỘ 3 -> nhanh gấp 3-4 lần v2.0!
+    private fun executeAutoTurn(isAuto: Boolean) {
         val acc = TileAutoService.instance
         if (acc == null) {
-            updateStatus("⚠ Chưa bật Dịch vụ Hỗ trợ (TileAuto v2.0)!")
+            updateStatus("⚠ Chưa bật Dịch vụ Hỗ trợ (TileAuto v100)!")
             autoRunning = false
             mainHandler.post { btnAuto?.text = "▶ AUTO" }
             updateKeepScreenOn()
@@ -762,15 +769,24 @@ class OverlayService : Service() {
         Thread {
             var nextDelay = cfg.tapDelayMs
             try {
-                val snap = if (isAuto) captureStableCleanSnapshot() else captureCleanSnapshot(forceHideBar = false)
+                val snap = captureCleanSnapshot(forceHideBar = false)
                 if (snap == null) {
                     updateStatus("⏳ Đang chờ khung hình game...")
-                    nextDelay = 450L
+                    nextDelay = 350L
                     return@Thread
                 }
 
                 syncFramesIfNeeded(snap)
                 val scan = TileSolver.scanScreen(snap, cfg)
+
+                if (scan.isGameOverDim) {
+                    snap.recycle()
+                    autoRunning = false
+                    mainHandler.post { btnAuto?.text = "▶ AUTO" }
+                    updateKeepScreenOn()
+                    updateStatus("⏸ Màn hình xám GAME OVER — đã tự dừng!")
+                    return@Thread
+                }
 
                 if (scan.boardTiles.isEmpty()) {
                     emptyBoardTicks++
@@ -785,23 +801,40 @@ class OverlayService : Service() {
                                     tapLatch.countDown()
                                 }
                             }
-                            tapLatch.await(700L, TimeUnit.MILLISECONDS)
+                            tapLatch.await(600L, TimeUnit.MILLISECONDS)
                             snap.recycle()
-                            nextDelay = 2000L
+                            nextDelay = 1600L
                             return@Thread
                         }
                     }
                     snap.recycle()
-                    updateStatus("⏳ Không thấy thẻ sáng (chờ qua màn / popup)...")
-                    nextDelay = 1000L
+                    updateStatus("⏳ Đang chờ màn mới / thẻ sáng...")
+                    nextDelay = 850L
                     return@Thread
                 }
                 emptyBoardTicks = 0
                 snap.recycle()
 
-                var mv = TileSolver.findBestTap(scan, cfg, failedTaps)
-                if (mv.tile == null && !mv.dangerStop && failedTaps.isNotEmpty()) {
-                    failedTaps.clear()
+                val nowMs = SystemClock.uptimeMillis()
+                // Dọn các thẻ blacklist đã hết hạn 5 giây
+                val expIter = failedTapsUntil.entries.iterator()
+                while (expIter.hasNext()) {
+                    if (expIter.next().value <= nowMs) expIter.remove()
+                }
+
+                // Kiểm tra nhanh xem cú chạm ở lượt trước có bị kẹt không (KHÔNG tốn thêm 1 lần quét riêng!)
+                val prevKey = lastTappedKey
+                if (isAuto && prevKey != null &&
+                    scan.boardTiles.size == lastBoardCount &&
+                    scan.trayTiles.size == lastTrayCount &&
+                    scan.boardTiles.any { Pair((it.cx / 28f).toInt(), (it.cy / 28f).toInt()) == prevKey }
+                ) {
+                    failedTapsUntil[prevKey] = nowMs + 5000L
+                }
+
+                var mv = TileSolver.findBestTap(scan, cfg, failedTapsUntil.keys)
+                if (mv.tile == null && !mv.dangerStop && failedTapsUntil.isNotEmpty()) {
+                    failedTapsUntil.clear()
                     mv = TileSolver.findBestTap(scan, cfg)
                 }
 
@@ -822,58 +855,62 @@ class OverlayService : Service() {
                 val target = mv.tile
                 if (target == null) {
                     updateStatus("⏳ ${mv.reason}")
-                    nextDelay = 900L
+                    nextDelay = 700L
                     return@Thread
                 }
 
-                if (cfg.hudEnabled) {
+                // Chỉ vẽ HUD khi bấm 1 NƯỚC hoặc khi người dùng tắt chế độ Turbo ẩn HUD
+                if (cfg.hudEnabled && (!isAuto || !cfg.turboAutoNoHud)) {
                     mainHandler.post {
                         hudView?.updateAnalysis(cfg.boardRect, cfg.trayRect, scan, mv, if (isAuto) "AUTO" else "1 NƯỚC")
                         hudView?.visibility = View.VISIBLE
                     }
-                    Thread.sleep(if (isAuto) 75L else 170L)
+                    Thread.sleep(if (isAuto) 55L else 140L)
                     mainHandler.post { hudView?.visibility = View.GONE }
-                    Thread.sleep(30L)
+                    Thread.sleep(20L)
                 }
+
+                val burstPts = if (isAuto && cfg.burstEnabled && mv.burstTiles.size >= 2) {
+                    mv.burstTiles.map { Pair(it.cx, it.cy) }
+                } else {
+                    listOf(Pair(target.cx, target.cy))
+                }
+
+                lastBoardCount = scan.boardTiles.size
+                lastTrayCount = scan.trayTiles.size
+                lastTappedKey = if (burstPts.size == 1) {
+                    Pair((target.cx / 28f).toInt(), (target.cy / 28f).toInt())
+                } else null
 
                 val tapLatch = CountDownLatch(1)
                 mainHandler.post {
-                    val ok = acc.performTap(target.cx, target.cy) { tapLatch.countDown() }
+                    val ok = if (burstPts.size > 1) {
+                        acc.performBurstTaps(burstPts, 95L) { tapLatch.countDown() }
+                    } else {
+                        acc.performTap(target.cx, target.cy, 40L) { tapLatch.countDown() }
+                    }
                     if (!ok) tapLatch.countDown()
                 }
-                tapLatch.await(1200L, TimeUnit.MILLISECONDS)
+                tapLatch.await(1500L, TimeUnit.MILLISECONDS)
 
-                Thread.sleep(cfg.tapDelayMs.coerceAtLeast(220L))
+                updateStatus("${mv.reason} | Khay:${scan.trayTiles.size}/7")
 
-                val afterSnap = captureCleanSnapshot(forceHideBar = false)
-                if (afterSnap != null) {
-                    val afterScan = TileSolver.scanScreen(afterSnap, cfg)
-                    val nextMv = TileSolver.findBestTap(afterScan, cfg)
-                    afterSnap.recycle()
+                // Nếu vừa ăn bộ 3 (burst >= 2 hoặc khay đang có 2) -> chờ thêm 120ms để 3 thẻ nổ sạch khỏi khay
+                val willClearNow = burstPts.size >= 2 || mv.reason.startsWith("🔥")
+                nextDelay = if (willClearNow) (cfg.tapDelayMs + 125L) else cfg.tapDelayMs
 
-                    val boardChanged = afterScan.boardTiles.size != scan.boardTiles.size ||
-                        afterScan.trayTiles.size != scan.trayTiles.size ||
-                        afterScan.boardTiles.none {
-                            abs(it.cx - target.cx) < 16f && abs(it.cy - target.cy) < 16f
+                if (!isAuto && cfg.hudEnabled) {
+                    Thread.sleep(nextDelay)
+                    val afterSnap = captureCleanSnapshot(forceHideBar = false)
+                    if (afterSnap != null) {
+                        val afterScan = TileSolver.scanScreen(afterSnap, cfg)
+                        val nextMv = TileSolver.findBestTap(afterScan, cfg)
+                        afterSnap.recycle()
+                        mainHandler.post {
+                            hudView?.updateAnalysis(cfg.boardRect, cfg.trayRect, afterScan, nextMv, "TIẾP")
+                            hudView?.visibility = View.VISIBLE
                         }
-
-                    if (boardChanged) {
-                        failedTaps.clear()
-                        updateStatus("✅ ${mv.reason} | Khay:${afterScan.trayTiles.size}/7")
-                        if (!isAuto && cfg.hudEnabled) {
-                            mainHandler.post {
-                                hudView?.updateAnalysis(cfg.boardRect, cfg.trayRect, afterScan, nextMv, "TIẾP")
-                                hudView?.visibility = View.VISIBLE
-                            }
-                        }
-                        nextDelay = 95L
-                    } else {
-                        failedTaps.add(Pair((target.cx / 28f).toInt(), (target.cy / 28f).toInt()))
-                        updateStatus("↺ Thẻ không phản hồi — chuyển sang thẻ khác...")
-                        nextDelay = 160L
                     }
-                } else {
-                    updateStatus("TileAuto [${TileAutoService.lastResult}] ${mv.reason}")
                 }
             } finally {
                 mainHandler.post { barView?.visibility = View.VISIBLE }
